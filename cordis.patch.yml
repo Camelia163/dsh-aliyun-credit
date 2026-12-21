@@ -1,0 +1,5 @@
+# dsh-aliyun-credit 的 bundle patch。
+# 行 id 必须等于包名（loader 用它 resolve 到本包，也是浏览器半侧的模块 id）。
+- insert:
+    - id: dsh-aliyun-credit
+      name: dsh-aliyun-credit

@@ -1,0 +1,7 @@
+# 统一用 LF 存库，避免 Windows 上被转成 CRLF 后再发布出去
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.zip binary
+*.xlsx binary

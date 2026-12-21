@@ -1,0 +1,8 @@
+node_modules/
+*.log
+*.bak
+*.bak[0-9]*
+.credentials*
+tmp/
+_trash/
+.DS_Store
