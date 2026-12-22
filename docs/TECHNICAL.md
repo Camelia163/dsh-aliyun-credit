@@ -134,21 +134,21 @@
 - 缓存命中率 = 缓存读取 ÷（未缓存输入 + 缓存读取 + 缓存写入）× 100%；没有输入时显示 `—`。当前 DSH 记录里 `cacheWriteTokens` 很可能是 0，界面如实显示。
 - 时间范围可选近 7 / 30 / 90 天或全部，按北京时间自然日切分（含今天）。fork 出来的会话只统计 `seq >= inheritedEventCount` 的自有事件，不重复计入继承来的父会话调用；同一调用按发生时间归属到模型和日期，不跨桶重复。
 - 页面包括：四个汇总卡（调用次数、总 tokens、缓存命中率、估算花费）、Token 构成、每日堆叠趋势、Token 热力图、模型用量与估算、每日用量明细（末尾独立加粗「合计（N 天）」表尾行）、会话成本估算（默认前 12 个，可显示全部；点开看会话 ID、目录、按模型的调用 / token / 命中率 / 估算，子代理的子会话带「子会话」标记）。
-- **Token 热力图**：一天一格，可切近 12 / 26 / 52 周，颜色分 5 档对应当天 token 总量；悬停显示日期、星期、tokens、调用次数与估算花费、峰段 / 谷段 tokens、缓存命中率。口径跟随本页云归属与排除来源；没有数据时也显示空网格，并提示统计起点与「改为从今天开始统计」。每日汇总的 `peakTokens` / `offpeakTokens` 按调用实际发生时间落在忙时还是闲时归类。
+- **Token 热力图**：一天一格，可切近 12 / 26 / 52 周，颜色分 5 档对应当天 token 总量；悬停显示日期、星期、tokens、调用次数与估算花费、峰段 / 谷段 tokens、缓存命中率。口径跟随本页统计范围与排除来源；没有数据时也显示空网格，并提示统计起点与「改为从今天开始统计」。每日汇总的 `peakTokens` / `offpeakTokens` 按调用实际发生时间落在忙时还是闲时归类。
 
-### 统计范围与云归属
+### 统计范围与来源筛选
 
 - **DSH 内置对齐（全历史，默认）**：请求 `days=all&cloud=all&full=1`，统计全部历史、全部供应商、全部时间，不排除来源、不叠加每日快照，方便与 DSH 自带的会话 / 总览统计核对。全历史模式不套用每日快照、不叠加多机导入，以免重复计数。
-- **切回安装后统计**：只统计首次安装时刻（或手动起点，手动起点为日期 00:00:00）之后的调用，并按云归属与排除来源筛选，再叠加每日快照与多机合并。工具栏仍可自由切换时间范围和云归属。
-- 顶部口径说明会列出原始扫描的会话 / 调用 / tokens 总量，以及被统计起点、来源排除、其他云筛掉的调用与 tokens。`usage.json` 支持 `full=1`，返回 `scopeMode`、`rawTotals`、`omitted` 便于对账。
-- **云归属**（`lib/usage.js` 的三层判断）：① 内置别名：`aliyun`、`ali`、`aliyuncloud`、`aliyuncloudcs`、`dashscope`、`bailian`、`百炼`、`阿里云`、`阿里` 归阿里云；`huawei`、`huaweicloud`、`huaweicloudcs`、`hw`、`华为云`、`华为` 归华为云。② 前缀兜底：`aliyun-*`、`huawei-*`。③ 用户在设置里手动映射（`prefs.providerMap`，值只能是 `aliyun` / `huawei`，最多 200 条）。DSH 里 provider 是添加模型时自填的，建议直接写 `aliyun` 或 `huawei`；未识别的会在筛选为阿里云时列出次数 / tokens，并可一键归档。
+- **切回安装后统计**：只统计首次安装时刻（或手动起点，手动起点为日期 00:00:00）之后的调用，并按阿里云归属与排除来源筛选，再叠加每日快照与多机合并。工具栏仍可自由切换时间范围和筛选口径。
+- 顶部口径说明会列出原始扫描的会话 / 调用 / tokens 总量，以及被统计起点、来源排除、渠道筛选掉的调用与 tokens。`usage.json` 支持 `full=1`，返回 `scopeMode`、`rawTotals`、`omitted` 便于对账。
+- **provider 与阿里云归属**：DSH 里的 `provider` 是添加模型时填写的渠道名，**不是必填前缀，也没有固定格式**，不需要为了本插件去改名。填 `aliyun`、`dashscope`、`bailian`、`百炼` 等常见写法，或 `aliyun-*` 形式，会自动识别为阿里云；填其它自定义名称也能正常记录 token 用量，只是在筛选「阿里云」时会被列为未识别，点「算阿里云」即可归入（也可在设置里手动映射，`prefs.providerMap` 最多 200 条）。
 - **排除来源**：`prefs.excludeProviders` 默认 `["workbuddy"]`，按 provider 名不区分大小写的包含匹配。WorkBuddy 模型由 `dsh-connect-workbuddy` 反代进 DSH，消耗 WorkBuddy 积分而非阿里云费用，默认排除；设置页可逐条添加、就地改名或移除，改动立即保存并刷新用量。排除只影响用量页统计，账单与余额不变。
 - 默认口径开关 `usageCloudDefault`（默认 `true`）：在安装后统计模式下，打开用量页默认「云归属 = 阿里云」；取消勾选则默认「全部云」。只影响初始筛选，页面上仍可随时切换。
 
 ### 快照、账单对账与多机合并
 
-- **每日用量快照**：每次非全历史加载把每天聚合后的 tokens / 估算金额按 `all` / `aliyun` / `huawei` 三种口径「只增不减」写入 `$DSH_HOME/.dsh-aliyun-credit-usage-daily.json`（保留 400 天）。某天重算结果比快照小时仍显示快照值并标 `ⓘ`，避免删除会话后历史数字变小。全历史（`full=1`）模式不写快照，也不拉账单缓存。
-- **账单对照**：每日明细表有「账单¥」与「覆盖率」两列。账单¥ 取 `DescribeInstanceBill(Granularity=DAILY)` 同日百炼 token 行的原价合计，T+1 出账、按阿里云账号去重后落盘到 `$DSH_HOME/.dsh-aliyun-credit-bill-daily.json`（最多 400 天）；首次补齐最近 31 天受 12 秒上限保护，剩余的下次刷新继续。覆盖率 = 本机记录 ÷ 账单 token，低于 90% 的日期会在表下点名。本机估算只是「这个 DSH 记录的用量」，账单还包含其它客户端、API 直调、已清理的会话，两者不一致属正常，金额以账单为准。每个会话另有 `byCloud`（各云调用次数与 tokens），会话行显示「阿里云 xx · 华为云 xx」。
+- **每日用量快照**：每次非全历史加载把每天聚合后的 tokens / 估算金额按 `all` / `aliyun` 等口径「只增不减」写入 `$DSH_HOME/.dsh-aliyun-credit-usage-daily.json`（保留 400 天）。某天重算结果比快照小时仍显示快照值并标 `ⓘ`，避免删除会话后历史数字变小。全历史（`full=1`）模式不写快照，也不拉账单缓存。
+- **账单对照**：每日明细表有「账单¥」与「覆盖率」两列。账单¥ 取 `DescribeInstanceBill(Granularity=DAILY)` 同日百炼 token 行的原价合计，T+1 出账、按阿里云账号去重后落盘到 `$DSH_HOME/.dsh-aliyun-credit-bill-daily.json`（最多 400 天）；首次补齐最近 31 天受 12 秒上限保护，剩余的下次刷新继续。覆盖率 = 本机记录 ÷ 账单 token，低于 90% 的日期会在表下点名。本机估算只是「这个 DSH 记录的用量」，账单还包含其它客户端、API 直调、已清理的会话，两者不一致属正常，金额以账单为准。每个会话另有 `byCloud`（按来源拆分的调用次数与 tokens），会话行可展开查看。
 - **多机用量合并**：余额、券、流水、账单金额来自阿里云账号，本来就一致；只有 token 用量是本机统计的。在「多机用量合并」卡片点「导出本机用量」得到 `dsh-usage-<机器名>-<日期>.json`，在另一台导入，两台互相导入后都能看合计。合并只影响汇总卡、每日趋势与模型用量表；**会话列表与账单覆盖率仍只看本机**。`usageMerge` 开关可随时关闭合并显示；同一台再次导入覆盖旧快照；最多 12 台。快照只含各类 token、调用次数与估算金额，不含消息正文或密钥；导入记录存 `$DSH_HOME/.dsh-aliyun-credit-usage-imports.json`，格式不对的文件会被拒绝。
 
 ## 成本估算与价目表
@@ -161,7 +161,7 @@
 
 单价单位是「元 / 百万 tokens」。忙时乘 1，闲时乘该价目行的折扣（`offpeak`，0–1 之间）。未匹配到价目的调用只计入 token 与次数，金额标「未定价」且不计入估算合计。全部金额都是按本地价目表计算的**估算**，不是供应商账单。
 
-- **按供应商匹配**：带 `provider` 的行只给对应供应商使用。调用里的 `aliyun` / `dashscope` / `bailian` / `百炼` 等写法优先命中 `alibaba-cn`，其次 `alibaba`；显式写 `alibaba` 则精确命中它自己。没有同供应商价目时回退到无供应商的「通用」行（包括旧版无 `provider` 的文件），再没有才标「未定价」；匹配忽略大小写。同一模型可以在不同供应商下各有一条价格，或另有一条通用价，互不覆盖。
+- **按供应商匹配**：价目表的「供应商」列可以留空，留空就是通用价，**不是必须填写云厂商前缀**。填了 `provider` 的行只给对应供应商使用。调用里的 `aliyun` / `dashscope` / `bailian` / `百炼` 等写法优先命中 `alibaba-cn`，其次 `alibaba`；显式写 `alibaba` 则精确命中它自己。没有同供应商价目时回退到无供应商的「通用」行（包括旧版无 `provider` 的文件），再没有才标「未定价」；匹配忽略大小写。同一模型可以在不同供应商下各有一条价格，或另有一条通用价，互不覆盖。
 - **默认价目是参考值，不是官方报价**：`deepseek-v4.1-flash-1214` 的输入 ¥2、缓存读 ¥0.04、输出 ¥8 按 2026-12-18 账单原价反推；缓存写未在实测账单里出现，暂按输入同价 ¥2 占位；`deepseek-v4.1-flash-1017` 先套用同系列占位价。请以阿里云百炼 / 账单实际价格为准，在页面里修改。
 - **编辑价目表**：用量页底部「模型价目表」→「编辑价目表」。每行可改供应商（留空 = 通用）、模型 ID、输入、缓存读、缓存写、输出与闲时折扣；支持添加 / 移除，最多 50 行。同一供应商下模型不能重复，但同一模型可在不同供应商下各有一条。保存时服务端严格校验（非空、同供应商不重复、非负数字、折扣范围），失败留在编辑态显示原因；保存成功后立即重算。价目存 `$DSH_HOME/.dsh-aliyun-credit-pricing.json`（`version: 2`，字段 `provider` / `providerName` / `model` / `input` / `cacheRead` / `cacheWrite` / `output` / `offpeak`）；旧 `version: 1` 无供应商文件按通用行读取；文件损坏时回退内置参考价，不影响页面打开。只读视图可按供应商筛选。
 - **第三方供应商注意**：阿里云百炼的闲忙时与法定节假日规则只适用于它的账单，第三方 API 供应商不保证照搬（可能没有闲时折扣、时段不同或只按活动期打折）。估算会按对应价目行套用阿里云的闲忙时与节假日日历；不想给某第三方模型打折时把它的「闲时折扣」设为 `1`，但它自己的忙闲时段仍以供应商账单为准。
@@ -215,7 +215,7 @@
 | GET | `/dsh-aliyun-credit/overview.json?refresh=1&account=<id>` | 余额 + 代金券 + 本月 / 今日花费 + 预算状态 |
 | GET / POST | `/dsh-aliyun-credit/settings.json` | GET：账号清单、`prefs`、券分类、节假日年度表概况与 `schedule`；POST：`action` 为 `add` / `update` / `remove` / `activate` / `test` / `prefs` / `provider-map` / `usage-import` / `usage-import-remove` / `holiday-parse`（只解析预览）/ `holiday-import`（按年写入）/ `holiday-remove`（删除某年外部表）/ `save-legacy` |
 | GET | `/dsh-aliyun-credit/flows.json?days=7\|30\|90&from=YYYY-MM-DD&to=YYYY-MM-DD&refresh=1&account=<id>` | 按天流水与用量（`days` 与 `from`+`to` 二选一，单次最多 92 天） |
-| GET | `/dsh-aliyun-credit/usage.json?days=7\|30\|90\|all&cloud=aliyun\|all&refresh=1&full=1` | 本机会话 token / 缓存统计、每日 / 模型 / 会话预估成本。`cloud` 默认 `aliyun`，被筛掉的其它云与未识别 provider 在 `provider` 字段返回；`refresh=1` 强制重扫；`full=1` 放开统计起点、来源排除、云筛选与每日快照，返回全历史 `rawTotals` 与 `scopeMode:"all-history"`（客户端默认口径即 `days=all&cloud=all&full=1`） |
+| GET | `/dsh-aliyun-credit/usage.json?days=7\|30\|90\|all&cloud=aliyun\|all&refresh=1&full=1` | 本机会话 token / 缓存统计、每日 / 模型 / 会话预估成本。`cloud` 默认 `aliyun`，被筛掉的来源与未识别 provider 在 `provider` 字段返回；`refresh=1` 强制重扫；`full=1` 放开统计起点、来源排除、渠道筛选与每日快照，返回全历史 `rawTotals` 与 `scopeMode:"all-history"`（客户端默认口径即 `days=all&cloud=all&full=1`） |
 | GET / POST | `/dsh-aliyun-credit/pricing.json` | GET：读取价目表与默认参考价；POST：`{ models: [...] }` 校验并保存，返回新价目表 |
 | GET | `/dsh-aliyun-credit/models-dev.json?force=1` | 供导入弹窗读取规范化后的 models.dev 美元价目；默认 12 小时缓存，`force=1` 强制刷新，失败且有过期缓存时返回 `stale:true` 与提示 |
 | GET | `/dsh-aliyun-credit/client.js` | 客户端 bundle（由宿主注入） |
@@ -246,7 +246,7 @@ dsh-aliyun-credit/
 └─ tests/                # 纯逻辑测试与无头 UI 测试
 ```
 
-- 测试命令：`node tests/usage-pricing.test.mjs`、`node tests/test-ui-v150.mjs`、`node tests/test-usage-route.mjs`、`node tests/test-ui-models-import.mjs`、`node tests/test-ui-settings.mjs`、`node tests/test-holidays.test.mjs`、`node tests/test-models-dev.mjs`、`node tests/test-merge-usage.test.mjs`。覆盖 usage 规范化、fork 去重、忙闲时计价、缓存命中率、未定价、云归属与按云过滤、按供应商校验 / 读写 / 匹配、全历史与安装后口径对账、每日合计表尾行、热力图、models.dev 导入、节假日解析、多机合并与设置页流程。
+- 测试命令：`node tests/usage-pricing.test.mjs`、`node tests/test-ui-v150.mjs`、`node tests/test-usage-route.mjs`、`node tests/test-ui-models-import.mjs`、`node tests/test-ui-settings.mjs`、`node tests/test-holidays.test.mjs`、`node tests/test-models-dev.mjs`、`node tests/test-merge-usage.test.mjs`。覆盖 usage 规范化、fork 去重、忙闲时计价、缓存命中率、未定价、来源归属与筛选、按供应商校验 / 读写 / 匹配、全历史与安装后口径对账、每日合计表尾行、热力图、models.dev 导入、节假日解析、多机合并与设置页流程。
 - 修改源码后重新加载插件生效；纯客户端改动刷新页面即可。宿主重复加载时会释放自己的旧路由，失败记入插件日志。
 - 提交前运行 `npm run scan`（`tools/precommit-scan.mjs`）：会检查 JSON 可解析、所有文本文件无 UTF-8 BOM，以及其它提交规范。
 - 版本发布固定流程：`npm run bump -- patch|minor|major|x.y.z` → 在本文「版本记录」补一行 → `npm run scan` → `git commit`。`npm run bump -- --check` 只校验 `package.json` 与 README 顶部版本一致、无 BOM。不要手工用 PowerShell 写回版本号。
@@ -278,7 +278,7 @@ dsh-aliyun-credit/
 
 | 版本 | 主要变化 |
 | --- | --- |
-| v1.15.0 | 用量默认对齐 DSH 内置（全历史 / 全部云 / 全部时间），口径说明列出被筛掉的调用与 tokens；每日明细新增独立「合计」表尾行。 |
+| v1.15.0 | 用量默认对齐 DSH 内置（全历史 / 全部来源 / 全部时间），口径说明列出被筛掉的调用与 tokens；每日明细新增独立「合计」表尾行。 |
 | v1.14.0 | 修复节假日保存后不回显；价目表按「供应商 + 模型」区分并修正导入时阿里云闲时折扣。 |
 | v1.13.0 | 节假日年度表改为真日历，可切「仅看节假日」；侧栏显示改为开关；支持从 models.dev 导入价目。 |
 | v1.12.1 | 修复节假日通知年份识别与「年份不合法」误报，可留空年份；设置页合并为一张卡片。 |
@@ -289,7 +289,7 @@ dsh-aliyun-credit/
 | v1.9.x | 版本号脚本；修复 package.json BOM 并加入提交前扫描；界面卡片化与折叠；排除来源逐条添加 / 改名；流水工具栏两行；用量筛选下拉。 |
 | v1.8.x | 新增用量统计起点、每日快照与账单覆盖率对照；按来源排除用量（默认排除 WorkBuddy）。 |
 | v1.7.0 | 每日明细新增账单¥ 与覆盖率；会话云拆分；每日用量快照。 |
-| v1.6.0 | 用量页按云归属过滤，支持手动映射未识别 provider。 |
+| v1.6.0 | 用量页支持只统计阿里云，支持手动映射未识别 provider。 |
 | v1.5.0 | 新增「用量」页、会话成本估算与本地模型价目表；修复宿主热重载旧路由残留。 |
 | v1.4.0 | 流水悬停显示峰 / 谷；代金券合并为大卡片；设置页账号折叠与添加 / 编辑弹窗。 |
 | v1.3.0 | 闲忙时改为内置规则与内置 2026 / 2027 节假日，支持额外假日与倒计时。 |
