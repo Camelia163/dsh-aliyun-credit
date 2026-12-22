@@ -102,4 +102,4 @@ if (rv) {
 
 assertClean('package.json', version, readmeVersion(updatedReadme))
 console.log('已写入版本 ' + version + '（package.json' + (rv ? ' + README' : '') + '，UTF-8 无 BOM）')
-console.log('下一步：补写 README 的「### v' + version + '」变更记录，再运行 npm run scan && git commit。')
+console.log('下一步：在 docs/TECHNICAL.md 的「版本记录」补一行 v' + version + '，再运行 npm run scan && git commit。')

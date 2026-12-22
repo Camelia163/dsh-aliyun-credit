@@ -2,7 +2,7 @@
   "name": "dsh-aliyun-credit",
   "version": "1.15.0",
   "private": true,
-  "description": "阿里云余额与代金券：侧栏一行显示可用金额，点开在右侧主栏整页查看明细、流水、预算、会话 token / 缓存统计与成本估算，支持多账号与 Excel 导出；只读 BSS OpenAPI，自带 ACS3 签名，不依赖其它插件。",
+  "description": "在 DSH 侧栏查看阿里云余额、代金券和每日花费，支持只读多账号、用量统计与成本估算。",
   "type": "module",
   "main": "index.js",
   "scripts": {
@@ -15,7 +15,8 @@
     "lib/",
     "tools/",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "docs/"
   ],
   "exports": {
     ".": "./index.js",
@@ -26,7 +27,7 @@
   "dsh": {
     "manifestVersion": 1,
     "displayName": "阿里云余额",
-    "description": "侧栏一行显示阿里云可用余额与代金券合计，点开在右侧整页看明细、流水、用量、成本估算、预算与设置。",
+    "description": "在侧栏查看阿里云余额与代金券，点开看每日流水、用量统计和成本估算。",
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
