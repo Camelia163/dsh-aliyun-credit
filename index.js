@@ -884,15 +884,14 @@ export function apply(root, config = {}) {
     const baseOpts = { days, now, extraHolidays: extra, holidays: holidayCalendar, providerMap }
     const aggAll = aggregateUsage(scoped, pricing.models, { ...baseOpts, cloud: 'all' })
     const aggAli = aggregateUsage(scoped, pricing.models, { ...baseOpts, cloud: 'aliyun' })
-    const aggHw = aggregateUsage(scoped, pricing.models, { ...baseOpts, cloud: 'huawei' })
-    const byScope = { all: aggAll, aliyun: aggAli, huawei: aggHw }
+    const byScope = { all: aggAll, aliyun: aggAli }
     const agg = byScope[cloudScope] || aggAll
 
     /* 每日快照：只增不减，防止历史会话被删/被重写后数字缩水。全历史核对模式不合并快照，保持与内置 token 完全同口径。 */
     const snapDoc = loadSnapshots()
     if (!full) {
       let snapChanged = false
-      for (const scope of ['all', 'aliyun', 'huawei']) {
+      for (const scope of ['all', 'aliyun']) {
         for (const d of byScope[scope].daily) {
           if (mergeDay(snapDoc, d.date, scope, { totalTokens: d.totalTokens, calls: d.calls, estimatedCost: d.estimatedCost })) snapChanged = true
         }
@@ -1169,12 +1168,12 @@ export function apply(root, config = {}) {
             }
 
             if (action === 'provider-map') {
-              /* 把某个 provider 归到指定云，或传 cloud:null 取消归档。 */
+              /* 把某个 provider 归为阿里云，或传 cloud:null 取消归档。其它云厂商不再内置归属。 */
               const provider = typeof body.provider === 'string' ? body.provider.trim() : ''
               if (!provider) { json(res, 200, { ok: false, error: '需要 provider' }); return }
               if (provider.length > 80) { json(res, 200, { ok: false, error: 'provider 过长' }); return }
               const cloud = body.cloud === null || body.cloud === '' ? null : body.cloud
-              if (cloud !== null && !['aliyun', 'huawei'].includes(cloud)) { json(res, 200, { ok: false, error: 'cloud 只能是 aliyun / huawei' }); return }
+              if (cloud !== null && cloud !== 'aliyun') { json(res, 200, { ok: false, error: 'cloud 只能是 aliyun' }); return }
               const cur = doc.prefs && typeof doc.prefs === 'object' ? doc.prefs : {}
               const map = normProviderMap(cur.providerMap)
               if (cloud === null) delete map[provider]

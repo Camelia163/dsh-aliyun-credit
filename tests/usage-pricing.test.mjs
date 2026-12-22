@@ -224,36 +224,38 @@ test('未定价模型：照常统计 tokens，但不计入估算金额；会话�
 
 /* ---------- 云归属识别与按云过滤 ---------- */
 
-test('云归属：内置别名、前缀兜底与未识别；CLOUDS 只有阿里云/华为云', () => {
-  assert.deepEqual(CLOUDS.map((c) => c.id), ['aliyun', 'huawei'])
+test('云归属：只内置阿里云别名与 aliyun-* 前缀；其它云厂商与自定义 provider 一律未识别', () => {
+  assert.deepEqual(CLOUDS.map((c) => c.id), ['aliyun'])
   assert.equal(normProviderKey(' Aliyun-Cloud.CS '), 'aliyuncloudcs')
   for (const p of ['aliyun', 'ALIYUN', 'AliyunCloud', 'dashscope', 'bailian', '百炼', '阿里云', '阿里']) {
     assert.equal(classifyProvider(p), 'aliyun', p)
   }
+  // 不再内置其它云厂商的归属：华为相关写法与普通自定义 provider 一样归为未识别
   for (const p of ['huawei', 'HuaweiCloudCS', 'hw', '华为云', '华为']) {
-    assert.equal(classifyProvider(p), 'huawei', p)
+    assert.equal(classifyProvider(p), 'unknown', p)
   }
   // 带后缀的写法靠前缀兜底
   assert.equal(classifyProvider('aliyun-bailian-prod'), 'aliyun')
-  assert.equal(classifyProvider('huawei-cloud-mrs'), 'huawei')
+  assert.equal(classifyProvider('huawei-cloud-mrs'), 'unknown')
   // 认不出的写法不能被静默归入任何云
   assert.equal(classifyProvider('my-proxy'), 'unknown')
   assert.equal(classifyProvider(''), 'unknown')
   assert.equal(classifyProvider(null), 'unknown')
+  assert.deepEqual(Object.keys(DEFAULT_PROVIDER_ALIASES), ['aliyun'])
 })
 
-test('云归属：手动 providerMap 优先于内置别名，额外别名可扩充', () => {
+test('云归属：手动 providerMap 只能归档为阿里云，其它值被忽略；额外别名可扩充', () => {
   const idx = buildProviderIndex({ aliyun: ['my-ali'] }, { 'my-proxy': 'aliyun', 'proxy2': 'huawei' })
   assert.equal(classifyProvider('my-ali', idx), 'aliyun')
   assert.equal(classifyProvider('MY-PROXY', idx), 'aliyun')
-  assert.equal(classifyProvider('proxy2', idx), 'huawei')
-  // 非法映射值被忽略
+  // 旧的 huawei 映射和其它非法值都被忽略
+  assert.equal(classifyProvider('proxy2', idx), 'unknown')
   const bad = buildProviderIndex(null, { x: 'gcp' })
   assert.equal(classifyProvider('x', bad), 'unknown')
   assert.equal(DEFAULT_PROVIDER_ALIASES.aliyun.includes('aliyun'), true)
 })
 
-test('按云过滤：cloud=aliyun 只累计阿里云，其它云与未识别进 excluded/unknownProviders', () => {
+test('按云过滤：cloud=aliyun 只累计阿里云，其它来源全部进 excluded/unknownProviders，可手动归档为阿里云', () => {
   const mk = (provider, tokens) => extractSessionUsage(snapshot({
     session: { id: provider + '-sess', title: provider },
     inheritedEventCount: 0,
@@ -267,19 +269,26 @@ test('按云过滤：cloud=aliyun 只累计阿里云，其它云与未识别进 
   assert.equal(ali.totals.totalTokens, 1000)
   assert.equal(ali.sessions.length, 1)
   assert.equal(ali.sessions[0].id, 'aliyun-sess')
-  const ex = ali.provider.excluded.find((e) => e.cloud === 'huawei')
-  assert.deepEqual([ex.label, ex.calls, ex.totalTokens], ['华为云', 1, 3000])
-  const un = ali.provider.excluded.find((e) => e.cloud === 'unknown')
-  assert.deepEqual([un.calls, un.totalTokens], [1, 50])
-  assert.deepEqual(ali.provider.unknownProviders, [{ provider: 'my-proxy', calls: 1, totalTokens: 50 }])
+  // 没有内置的其它云归属：huawei 和 my-proxy 都归为未识别，合并进同一条 excluded
+  assert.deepEqual(ali.provider.excluded, [{ cloud: 'unknown', label: '未识别', calls: 2, totalTokens: 3050 }])
+  assert.deepEqual(ali.provider.unknownProviders, [
+    { provider: 'huawei', calls: 1, totalTokens: 3000 },
+    { provider: 'my-proxy', calls: 1, totalTokens: 50 },
+  ])
 
   // 手动把 my-proxy 归到阿里云后，它会被并入统计
   const withMap = aggregateUsage(sessions, defaultPriceModels(), { now: at('2026-12-21T03:00:00Z'), days: 'all', cloud: 'aliyun', providerMap: { 'my-proxy': 'aliyun' } })
   assert.equal(withMap.totals.calls, 2)
   assert.equal(withMap.totals.totalTokens, 1050)
-  assert.equal(withMap.provider.excluded.some((e) => e.cloud === 'unknown'), false)
+  assert.deepEqual(withMap.provider.excluded, [{ cloud: 'unknown', label: '未识别', calls: 1, totalTokens: 3000 }])
+  assert.deepEqual(withMap.provider.unknownProviders, [{ provider: 'huawei', calls: 1, totalTokens: 3000 }])
 
-  // cloud=all 不排除任何云
+  // 把 huawei 映射成 'huawei' 不再是合法归档，不会被识别
+  const hwMap = aggregateUsage(sessions, defaultPriceModels(), { now: at('2026-12-21T03:00:00Z'), days: 'all', cloud: 'aliyun', providerMap: { huawei: 'huawei' } })
+  assert.equal(hwMap.totals.calls, 1)
+  assert.equal(hwMap.provider.excluded[0].calls, 2)
+
+  // cloud=all 不排除任何来源
   const all = aggregateUsage(sessions, defaultPriceModels(), { now: at('2026-12-21T03:00:00Z'), days: 'all', cloud: 'all' })
   assert.equal(all.totals.calls, 3)
   assert.equal(all.totals.totalTokens, 4050)

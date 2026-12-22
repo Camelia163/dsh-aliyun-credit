@@ -115,7 +115,7 @@ async function fetchStub(url, opts) {
         provider: {
           cloud: url.includes('cloud=all') ? 'all' : 'aliyun',
           label: url.includes('cloud=all') ? '全部云' : '阿里云',
-          excluded: url.includes('cloud=all') ? [] : [{ cloud: 'huawei', label: '华为云', calls: 1179, totalTokens: 12345678 }],
+          excluded: url.includes('cloud=all') ? [] : [{ cloud: 'unknown', label: '未识别', calls: 1179, totalTokens: 12345678 }],
           unknownProviders: url.includes('cloud=all') ? [] : [{ provider: 'my-proxy', calls: 12, totalTokens: 3456 }],
         },
       })
@@ -675,7 +675,7 @@ fetchLog = []
 usageMode = 'provider'
 mount(t.UsageView, { refreshNonce: 0 })
 await settle()
-await ok('默认先对齐 DSH 全量；切回安装后统计后按「默认只统计阿里云」请求 cloud=aliyun，并提示已排除的华为云与未识别 provider', async () => {
+await ok('默认先对齐 DSH 全量；切回安装后统计后按「默认只统计阿里云」请求 cloud=aliyun，并提示已排除的未识别来源与可归档 provider', async () => {
   let last = fetchLog.filter((f) => f.url.startsWith(USAGE_URL)).pop()
   assert.equal(last.url, USAGE_URL + '?days=all&cloud=all&full=1')
   assert.ok(selText('云归属').includes('全部云'), selText('云归属'))
@@ -685,9 +685,12 @@ await ok('默认先对齐 DSH 全量；切回安装后统计后按「默认只�
   assert.ok(selText('云归属').includes('阿里云'), selText('云归属'))
   const txt = textOf(tree())
   assert.ok(txt.includes('已按「阿里云」筛选'))
-  assert.ok(txt.includes('华为云 1,179 次'))
+  assert.ok(txt.includes('未识别 1,179 次'), txt.slice(0, 600))
   assert.ok(txt.includes('my-proxy'))
-  assert.ok(txt.includes('当前只统计阿里云调用'))
+  assert.ok(txt.includes('当前只统计识别为阿里云的调用'))
+  assert.ok(!txt.includes('华为'), '界面不应再有华为文案')
+  assert.ok(!txt.includes('算华为云'), '界面不应再有「算华为云」按钮')
+  assert.ok(txt.includes('可在设置「排除的来源」里填入它的名称'), '应提示用设置页手动排除其它来源')
 })
 await ok('点「算阿里云」把未识别 provider 归档：POST provider-map 并重新拉取', async () => {
   const before = fetchLog.length

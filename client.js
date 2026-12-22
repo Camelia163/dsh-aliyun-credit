@@ -2852,13 +2852,12 @@ function AccountPickers({ accs }) {
           unknownProviders.length > 0
             ? h('div', { style: { marginTop: '8px' } },
               h('div', { className: 'dac-sub', style: { marginBottom: '4px' } },
-                '这些 provider 无法自动识别；若确实属于阿里云，可点「算阿里云」并入统计（也可在设置里手动归档）：'),
+                '这些 provider 无法自动识别，默认不计入阿里云口径；若确实属于阿里云，可点「算阿里云」并入统计。若不属于阿里云、想在任何口径下都排除，可在设置「排除的来源」里填入它的名称：'),
               unknownProviders.slice(0, 8).map((u) => h('div', { key: 'u:' + u.provider, className: 'dac-row', style: { flexWrap: 'wrap', gap: '6px', marginBottom: '4px' } },
                 h('span', { className: 'dac-mono' }, u.provider),
                 h('span', { className: 'dac-sub' }, fmtInt(u.calls) + ' 次 / ' + fmtTokens(u.totalTokens)),
                 h('div', { className: 'dac-spacer' }),
-                h('button', { className: 'dac-btn dac-btnmini', type: 'button', onClick: () => assignProvider(u.provider, 'aliyun') }, '算阿里云'),
-                h('button', { className: 'dac-btn dac-btnmini', type: 'button', onClick: () => assignProvider(u.provider, 'huawei') }, '算华为云'))))
+                h('button', { className: 'dac-btn dac-btnmini', type: 'button', onClick: () => assignProvider(u.provider, 'aliyun') }, '算阿里云'))))
             : null)
         : null
 
@@ -3113,7 +3112,7 @@ function AccountPickers({ accs }) {
         scopeNotice,
         h('div', { className: 'dac-note' },
           '成本估算依据本机会话记录与下方可编辑价目表，仅供参考，不等于阿里云账单。' +
-          (cloud === 'aliyun' ? ' 当前只统计阿里云调用，华为云等其它云已排除。' : ' 当前统计全部云的调用。'),
+          (cloud === 'aliyun' ? ' 当前只统计识别为阿里云的调用，未识别的其它来源已排除。' : ' 当前统计全部云的调用。'),
           calls > 0 && unpriced > 0 ? ' 有 ' + fmtInt(unpriced) + ' 次调用的模型未匹配到价目，未计入估算金额。' : ''),
         h('div', { className: 'dac-sub', style: { marginBottom: '10px', lineHeight: 1.6 } },
           '扫描 ' + fmtInt(data.sessionsTotal) + ' 个会话' +

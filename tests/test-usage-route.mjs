@@ -121,7 +121,8 @@ check('ok=true', u.ok === true, JSON.stringify(u).slice(0, 200))
 check('scannedAt 存在', !!u.scannedAt)
 check('阿里云会话 s1 有 2 次调用', (u.sessions.find((s) => s.id === 's1') || {}).calls === 2)
 check('s2 在阿里云口径下只算 1 次调用', (u.sessions.find((s) => s.id === 's2') || {}).calls === 1)
-check('s2 byCloud 含华为云', JSON.stringify((u.sessions.find((s) => s.id === 's2') || {}).byCloud || []).includes('huawei'))
+check('s2 byCloud 含未识别（huawei 不再内置归属）', ((u.sessions.find((s) => s.id === 's2') || {}).byCloud || []).some((c) => c.cloud === 'unknown' && c.calls === 1))
+check('阿里云口径下 huawei 调用进 excluded.unknownProviders', JSON.stringify(u.provider && u.provider.unknownProviders) === '[{"provider":"huawei","calls":1,"totalTokens":1020000}]', JSON.stringify(u.provider))
 const d19 = u.daily.find((d) => d.date === '2026-12-19')
 check('daily 有 12-19', !!d19)
 check('12-19 汇总 tokens = 1,201,000', d19 && d19.totalTokens === 1201000, d19 && String(d19.totalTokens))
@@ -131,6 +132,7 @@ check('快照文件已写', existsSync(snapFile))
 const snap = JSON.parse(readFileSync(snapFile, 'utf8'))
 check('快照含 aliyun 口径 12-19', !!(snap.days['2026-12-19'] && snap.days['2026-12-19'].aliyun))
 check('快照含 all 口径 12-19', !!(snap.days['2026-12-19'] && snap.days['2026-12-19'].all))
+check('快照不再写入 huawei 口径', !(snap.days['2026-12-19'] && 'huawei' in snap.days['2026-12-19']), JSON.stringify(Object.keys(snap.days['2026-12-19'] || {})))
 
 console.log('[2] 删除会话后重扫：历史不缩水（fromSnapshot）')
 const before = snap.days['2026-12-19'].aliyun.totalTokens
@@ -150,11 +152,20 @@ sessions = [
     { time: t19, provider: 'huawei', model: 'deepseek-v4.1-flash-1017', input: 300000, cacheRead: 700000, output: 20000 },
   ]),
 ]
-console.log('[3] cloud=all 口径：两个云都计入')
+console.log('[3] cloud=all 口径：阿里云与未识别来源都计入')
 const u3 = await json('/dsh-aliyun-credit/usage.json?days=30&cloud=all&refresh=1')
 const s2all = (u3.sessions.find((s) => s.id === 's2') || {})
 check('cloud=all 时 s2 有 2 次调用', s2all.calls === 2, String(s2all.calls))
-check('cloud=all 时 s2 byCloud 两个云', (s2all.byCloud || []).length === 2, JSON.stringify(s2all.byCloud))
+check('cloud=all 时 s2 byCloud 为阿里云 + 未识别', (s2all.byCloud || []).length === 2 && s2all.byCloud.some((c) => c.cloud === 'aliyun') && s2all.byCloud.some((c) => c.cloud === 'unknown'), JSON.stringify(s2all.byCloud))
+
+console.log('[3b] provider-map 只接受阿里云归档；旧 huawei 映射被丢弃')
+const pmBad = JSON.parse((await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'provider-map', provider: 'my-proxy', cloud: 'huawei' } })).body)
+check('provider-map 拒绝 cloud=huawei', pmBad.ok === false && String(pmBad.error).includes('cloud 只能是 aliyun'), JSON.stringify(pmBad).slice(0, 160))
+const pmOk = JSON.parse((await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'provider-map', provider: 'my-proxy', cloud: 'aliyun' } })).body)
+check('provider-map 接受 cloud=aliyun 并写入 prefs.providerMap', pmOk.ok === true && pmOk.settings && pmOk.settings.prefs.providerMap['my-proxy'] === 'aliyun', JSON.stringify(pmOk).slice(0, 200))
+const pmClear = JSON.parse((await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'provider-map', provider: 'my-proxy', cloud: null } })).body)
+check('provider-map 传 null 取消归档', pmClear.ok === true && !('my-proxy' in pmClear.settings.prefs.providerMap), JSON.stringify(pmClear.prefs || {}).slice(0, 160))
+check('settings 不再暴露 huawei 归属', !JSON.stringify(pmClear.settings.prefs.providerMap || {}).includes('huawei'))
 
 console.log('[4] 统计起点：自动=插件首次运行的精确时刻；可核对原始 / 起点前 / 全历史')
 check('自动起点所在日期为安装当天 12-01', u.usageStart === '2026-12-01', u.usageStart)
@@ -205,6 +216,24 @@ check('总 tokens 只含正常会话 110,000', u5.totals.totalTokens === 110000,
 await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'prefs', excludeProviders: [] } })
 const u5b = await json('/dsh-aliyun-credit/usage.json?days=30&cloud=all&refresh=1')
 check('清空排除后 workbuddy 会话回来', u5b.sessions.some((s) => s.id === 's7'), JSON.stringify(u5b.sessions.map((s) => s.id)))
+await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'prefs', excludeProviders: ['workbuddy'] } })
+
+console.log('[5b] 手动排除来源：在设置里填 huawei 即排除其调用（不依赖后端归属）')
+sessions = [
+  mkSession('s6b', '阿里云 + 其它来源', [
+    { time: t19, provider: 'aliyun', model: 'deepseek-v4.1-flash-1214', input: 100000, cacheRead: 0, output: 10000 },
+    { time: t19, provider: 'huawei', model: 'deepseek-v4.1-flash-1017', input: 300000, cacheRead: 700000, output: 20000 },
+  ]),
+]
+const uHw0 = await json('/dsh-aliyun-credit/usage.json?days=30&cloud=all&refresh=1')
+check('未手动排除时 cloud=all 计入 huawei 调用', uHw0.totals.calls === 2 && uHw0.totals.totalTokens === 1130000, JSON.stringify(uHw0.totals))
+await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'prefs', excludeProviders: ['huawei'] } })
+const uHw1 = await json('/dsh-aliyun-credit/usage.json?days=30&cloud=all&refresh=1')
+check('设置 excludeProviders=[huawei] 后其调用被排除', uHw1.totals.calls === 1 && uHw1.totals.totalTokens === 110000, JSON.stringify(uHw1.totals))
+check('excludedProviderCalls=1 且 omitted 列出排除来源', uHw1.excludedProviderCalls === 1 && uHw1.omitted.excludedProviders.calls === 1 && uHw1.omitted.excludedProviders.totalTokens === 1020000, JSON.stringify(uHw1.omitted))
+await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'prefs', excludeProviders: [] } })
+const uHw2 = await json('/dsh-aliyun-credit/usage.json?days=30&cloud=all&refresh=1')
+check('清空排除列表后 huawei 调用恢复计入', uHw2.totals.calls === 2 && uHw2.totals.totalTokens === 1130000, JSON.stringify(uHw2.totals))
 await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'prefs', excludeProviders: ['workbuddy'] } })
 
 console.log('[6] 多机用量合并：导出快照 → 导入 → 合并 → 移除')
