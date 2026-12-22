@@ -29,6 +29,7 @@ import {
   DEFAULT_PREFS,
   normSchedule,
   normUsageStart,
+  isValidDateKey,
   normExcludeProviders,
   publicAccounts,
   refsFor,
@@ -52,7 +53,7 @@ import { loadPricing, savePricing } from './lib/pricing.js'
 import { loadModelsDevCatalog } from './lib/models-dev.js'
 import { aggregateUsage, extractSessionUsage, providerExcluded } from './lib/usage.js'
 import { applyToDaily, loadSnapshots, mergeDay, pruneDays, saveSnapshots } from './lib/usage-snapshot.js'
-import { applySnapshots, buildSnapshot, validateSnapshot } from './lib/merge-usage.js'
+import { applySnapshots, buildSnapshot, isFullRangeSnapshot, validateSnapshot } from './lib/merge-usage.js'
 import { MAX_IMPORTS, addImport, loadImports, removeImport, saveImports } from './lib/usage-imports.js'
 import { keyOf as billKeyOf, loadBillCache, pruneBills, saveBillCache } from './lib/bill-days.js'
 
@@ -82,7 +83,11 @@ function registerOwnRoute(ctx, route) {
   if (table && typeof table.delete === 'function' && typeof table.has === 'function' && table.has(route.path)) {
     table.delete(route.path)
   }
-  return ctx.webServer.register(route)
+  const handler = route && typeof route.handler === 'function' ? route.handler : null
+  const wrapped = handler
+    ? { ...route, handler: (req, res) => { if (!allowPluginRequest(req, res)) return; return handler(req, res) } }
+    : route
+  return ctx.webServer.register(wrapped)
 }
 
 function logPath() {
@@ -162,6 +167,79 @@ function json(res, status, payload) {
   res.end(JSON.stringify(payload))
 }
 
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+/** 读取请求头（大小写不敏感；Node 的 req.headers 通常是全小写）。 */
+function headerOf(req, name) {
+  const headers = req && req.headers
+  if (!headers || typeof headers !== 'object') return ''
+  const raw = headers[name] !== undefined ? headers[name] : headers[name.toLowerCase()]
+  if (Array.isArray(raw)) return raw.length ? String(raw[0]) : ''
+  return raw === undefined || raw === null ? '' : String(raw)
+}
+
+/** 把 Host 头归一成 host[:port]（去掉默认端口、转小写）。 */
+function normalizeHost(raw) {
+  const s = String(raw || '').trim().toLowerCase()
+  if (!s) return ''
+  try { return new URL('http://' + s).host.toLowerCase() } catch { return s }
+}
+
+/** Origin/Referer 的 host 是否与请求 Host 一致（只比 host:port，兼容反代终止 TLS）。 */
+function isSameHost(value, host) {
+  const want = normalizeHost(host)
+  if (!want) return false
+  let url
+  try { url = new URL(String(value || '').trim()) } catch { return false }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+  return url.host.toLowerCase() === want
+}
+
+/**
+ * 插件路由统一入口的同源防护：
+ *   - 写方法必须是 application/json（允许 ;charset 后缀），否则 415；
+ *   - 带 Origin/Referer 时必须与请求 Host 同源，否则 403；
+ *   - Sec-Fetch-Site: cross-site 一律 403（GET 只读接口同样拦截）；
+ *   - 三类头都没有的非浏览器请求（curl/node 脚本）放行。
+ */
+function allowPluginRequest(req, res) {
+  const method = String((req && req.method) || 'GET').toUpperCase()
+  const host = headerOf(req, 'host')
+  const origin = headerOf(req, 'origin')
+  const referer = headerOf(req, 'referer')
+  const site = headerOf(req, 'sec-fetch-site').trim().toLowerCase()
+  if (site === 'cross-site') {
+    json(res, 403, { ok: false, error: 'cross-site request rejected' })
+    return false
+  }
+  if (origin && !isSameHost(origin, host)) {
+    json(res, 403, { ok: false, error: 'origin not allowed' })
+    return false
+  }
+  if (referer && !isSameHost(referer, host)) {
+    json(res, 403, { ok: false, error: 'referer not allowed' })
+    return false
+  }
+  if (WRITE_METHODS.has(method)) {
+    const ct = headerOf(req, 'content-type').split(';')[0].trim().toLowerCase()
+    if (ct !== 'application/json') {
+      json(res, 415, { ok: false, error: 'Content-Type must be application/json' })
+      return false
+    }
+  }
+  return true
+}
+
+/** 给异步操作加超时兜底；操作先完成时清掉定时器，避免悬挂的 timer 拖住进程。 */
+function raceTimeout(promise, ms, fallback) {
+  let timer = null
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms)
+    if (timer && typeof timer.unref === 'function') timer.unref()
+  })
+  return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer) })
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let raw = ''
@@ -189,7 +267,7 @@ function pad2(n) {
 }
 
 function dayKey(d) {
-  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate())
+  return String(d.getFullYear()).padStart(4, '0') + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate())
 }
 
 function toNum(value) {
@@ -231,12 +309,16 @@ function pickItem(it) {
   }
 }
 
-/** 拉取某一天的后付费明细；NextToken 分页取全。 */
+/** 单日账单最多翻 10 页（300 行/页）；返回 { items, truncated }，翻满仍有 NextToken 时 truncated=true。 */
+const BILL_MAX_PAGES = 10
+
+/** 拉取某一天的后付费明细；NextToken 分页，超过页数上限时标记截断而不是静默丢弃。 */
 async function fetchDayBill({ ak, sk, endpoint, date }) {
   const cycle = date.slice(0, 7)
   const items = []
   let token
-  for (let page = 0; page < 10; page += 1) {
+  let truncated = false
+  for (let page = 0; page < BILL_MAX_PAGES; page += 1) {
     const params = {
       BillingCycle: cycle,
       BillingDate: date,
@@ -252,8 +334,9 @@ async function fetchDayBill({ ak, sk, endpoint, date }) {
     for (const it of list) items.push(pickItem(it))
     token = data.NextToken
     if (!token) break
+    if (page === BILL_MAX_PAGES - 1) truncated = true
   }
-  return items
+  return { items, truncated }
 }
 
 /** 日期区间上限：90 天。再多就分次查，避免触发 BSS 限流。 */
@@ -283,15 +366,42 @@ function summarizeBillTokens(items) {
   return { tokens: Math.round(tokens), gross: r6(gross), cash: r6(cash), coupon: r6(coupon), rows }
 }
 
-/** 由 days 或 from/to 生成升序日期列表（含首尾）。 */
-function dateRange({ days, from, to, today = new Date() }) {
+/** 校验 'YYYY-MM-DD' 是真实日历日期；返回 UTC 零点毫秒，非法返回 NaN（不把 02-31 滚成 03-03）。 */
+function parseDayKey(raw) {
+  const s = String(raw == null ? '' : raw).trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return NaN
+  const y = Number(s.slice(0, 4))
+  const m = Number(s.slice(5, 7))
+  const d = Number(s.slice(8, 10))
+  if (y < 1 || m < 1 || m > 12 || d < 1 || d > 31) return NaN
+  const dt = new Date(0)
+  dt.setUTCHours(0, 0, 0, 0)
+  dt.setUTCFullYear(y, m - 1, d)
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return NaN
+  return dt.getTime()
+}
+
+/** UTC 毫秒 → 'YYYY-MM-DD'（dateRange 全程用 UTC 做日期算术，避免本地时区/DST 偏移）。 */
+function utcDayKey(ms) {
+  const d = new Date(ms)
+  return String(d.getUTCFullYear()).padStart(4, '0') + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate())
+}
+
+/**
+ * 由 days 或 from/to 生成升序日期列表（含首尾）。
+ * from/to 必须是真实日历日期且 from <= to，否则安全回退到按 days 的最近 N 天；
+ * 区间超过 RANGE_MAX_DAYS 时直接从终点往前生成最近 92 天，不物化超长区间。
+ */
+export function dateRange({ days, from, to, today = new Date() } = {}) {
   if (from && to) {
-    const a = new Date(String(from) + 'T00:00:00')
-    const b = new Date(String(to) + 'T00:00:00')
-    if (!Number.isNaN(a.getTime()) && !Number.isNaN(b.getTime()) && a <= b) {
+    const aMs = parseDayKey(from)
+    const bMs = parseDayKey(to)
+    if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs <= bMs) {
+      const totalDays = Math.round((bMs - aMs) / 86400000) + 1
+      const take = Math.min(RANGE_MAX_DAYS, totalDays)
       const out = []
-      for (let d = new Date(a); d <= b; d.setDate(d.getDate() + 1)) out.push(dayKey(d))
-      return out.slice(-RANGE_MAX_DAYS)
+      for (let i = take - 1; i >= 0; i -= 1) out.push(utcDayKey(bMs - i * 86400000))
+      return out
     }
   }
   const n = Math.min(RANGE_MAX_DAYS, Math.max(1, Math.trunc(Number(days) || 7)))
@@ -309,9 +419,17 @@ async function buildFlows({ ak, sk, endpoint, dates }) {
   const runOne = async (date) => {
     try {
       const got = await fetchDayBill({ ak, sk, endpoint, date })
-      for (const g of got) items.push({ date, ...g })
+      for (const g of got.items) items.push({ date, ...g })
+      if (got.truncated) {
+        errors.push({
+          date,
+          scope: 'bill',
+          code: 'BILL_TRUNCATED',
+          message: `账单明细超过 ${BILL_MAX_PAGES} 页上限（已取 ${got.items.length} 行），当天数据不完整`,
+        })
+      }
     } catch (err) {
-      errors.push({ date, message: String((err && err.message) || err) })
+      errors.push({ date, scope: 'bill', code: 'BILL_ERROR', message: String((err && err.message) || err) })
     }
   }
   const workers = []
@@ -343,6 +461,8 @@ export function budgetStatusOf(budget, spend) {
     monthOver: b.month > 0 && month >= b.month,
     dayPct: b.day > 0 ? Math.round((day / b.day) * 100) : null,
     monthPct: b.month > 0 ? Math.round((month / b.month) * 100) : null,
+    /* 花费数据不完整（有日期拉取失败）时，未超预算只是「目前没看到超」，不是确定结论。 */
+    partial: s.partial === true,
   }
 }
 
@@ -373,6 +493,7 @@ async function buildSpend({ ak, sk, endpoint, accountId, cache }) {
     perDay.set(it.date, (perDay.get(it.date) || 0) + v)
   }
   const r2 = (n) => Math.round(n * 100) / 100
+  const partial = flow.errors.length > 0
   const payload = {
     day: r2(perDay.get(dayKey(today)) || 0),
     month: r2(month),
@@ -380,35 +501,74 @@ async function buildSpend({ ak, sk, endpoint, accountId, cache }) {
     monthTo: dates[dates.length - 1],
     days: dates.length,
     errors: flow.errors.slice(0, 3),
+    /* 有日期拉取失败：金额只是下界，标 partial 且绝不写缓存，下次请求重新计算。 */
+    partial,
     fetchedAt: new Date().toISOString(),
   }
-  cache.set(ck, { at: now, payload })
+  if (!partial) cache.set(ck, { at: now, payload })
   return payload
 }
 
 const BILL_LOOKBACK_DAYS = 31
+const BILL_EMPTY_BACKOFF_MS = 10 * 60 * 1000
+const BILL_EMPTY_MAX_BACKOFF_MS = 6 * 60 * 60 * 1000
 
 /**
  * 读取/补齐最近若干天的账单汇总（按阿里云账号去重缓存，出账后即为最终值）。
- * 只用于校准本机会话估算，任何一天失败都静默跳过。
+ * 只用于校准本机会话估算，任何一天失败都静默跳过；
+ * 截断或空结果绝不标 final：截断下次继续补，空账单按 retryAt 指数退避重试。
  */
 async function usageDayBills({ ak, sk, endpoint, accountId, dates }) {
   const doc = loadBillCache()
   const todayKey = dayKey(new Date())
+  const now = Date.now()
   const wanted = Array.from(new Set((Array.isArray(dates) ? dates : []).filter(Boolean)))
     .filter((d) => d < todayKey)
     .sort()
     .slice(-BILL_LOOKBACK_DAYS)
   const queue = wanted.filter((d) => {
     const hit = doc.days[billKeyOf(accountId, d)]
-    return !(hit && hit.final)
+    if (!hit) return true
+    if (hit.final) return false
+    /* 非 final：截断结果下次继续补；空账单在退避期内不重复请求，过期后重试。 */
+    if (hit.retryAt && now < Number(hit.retryAt)) return false
+    return true
   })
   let fetched = 0
   const runOne = async (date) => {
+    const key = billKeyOf(accountId, date)
+    const prev = doc.days[key]
     try {
-      const items = await fetchDayBill({ ak, sk, endpoint, date })
+      const { items, truncated } = await fetchDayBill({ ak, sk, endpoint, date })
       const s = summarizeBillTokens(items)
-      doc.days[billKeyOf(accountId, date)] = { date, accountId, ...s, final: true, fetchedAt: new Date().toISOString() }
+      /* 截断或空结果只拿到部分数据：若之前已取到更多（例如上次截断留下 3000 行、这次却是空），
+       * 保留已取到的较大汇总，不把已有数据冲掉；仍不标 final，下次继续补。 */
+      const keepPrev = (cur) => {
+        if (!prev || prev.final) return cur
+        return {
+          tokens: Math.max(Number(prev.tokens) || 0, cur.tokens),
+          gross: Math.max(Number(prev.gross) || 0, cur.gross),
+          cash: Math.max(Number(prev.cash) || 0, cur.cash),
+          coupon: Math.max(Number(prev.coupon) || 0, cur.coupon),
+          rows: Math.max(Number(prev.rows) || 0, cur.rows),
+        }
+      }
+      const fetchedAt = new Date().toISOString()
+      if (truncated) {
+        /* 截断：保留已取到的部分，但绝不标 final，下次请求继续补。 */
+        doc.days[key] = { date, accountId, ...keepPrev(s), final: false, truncated: true, emptyCount: 0, retryAt: null, fetchedAt }
+        fetched += 1
+        return
+      }
+      if (items.length === 0 || !s.rows) {
+        /* 空账单：可能尚未出账，存短期负缓存并指数退避，避免每次刷新都打接口。 */
+        const emptyCount = (Number(prev && prev.emptyCount) || 0) + 1
+        const backoff = Math.min(BILL_EMPTY_MAX_BACKOFF_MS, BILL_EMPTY_BACKOFF_MS * Math.pow(2, emptyCount - 1))
+        doc.days[key] = { date, accountId, ...keepPrev(s), final: false, truncated: false, emptyCount, retryAt: Date.now() + backoff, fetchedAt }
+        fetched += 1
+        return
+      }
+      doc.days[key] = { date, accountId, ...s, final: true, truncated: false, emptyCount: 0, retryAt: null, fetchedAt }
       fetched += 1
     } catch { /* 单日失败不影响其它天 */ }
   }
@@ -492,12 +652,9 @@ export function apply(root, config = {}) {
     const doc = accounts()
     const manual = normUsageStart(doc.prefs && doc.prefs.usageStart)
     if (manual) {
-      return {
-        key: manual,
-        atMs: Date.parse(manual + 'T00:00:00'),
-        auto: false,
-        label: manual + ' 00:00',
-      }
+      const atMs = Date.parse(manual + 'T00:00:00')
+      /* 手动日期必须是真实日历且可解析；否则回退自动起点，避免 atMs=NaN 让后续 toISOString 抛错。 */
+      if (Number.isFinite(atMs)) return { key: manual, atMs, auto: false, label: manual + ' 00:00' }
     }
     const inst = Number(doc.installedAt)
     if (Number.isFinite(inst) && inst > 0) {
@@ -629,7 +786,8 @@ export function apply(root, config = {}) {
       try {
         const raw = await queryOverview({ ak, sk, endpoint: state.endpoint })
         const data = applyCouponPrefs(raw, accounts().prefs)
-        const payload = { ok: data.ok, fetchedAt, stale: false, account: accountInfo, data, errors: data.errors }
+        /* data.ok 可能因代金券部分失败为 false，但已取到的余额/券数据必须原样带给前端。 */
+        const payload = { ok: data.ok, fetchedAt, stale: false, account: accountInfo, data, errors: data.errors, partialError: data.partialError || null }
         /* 预算只在设了阈值时才算（每月最多 31 次 DescribeInstanceBill，30 分钟缓存）。 */
         const budget = normBudget(accounts().prefs.budget)
         payload.budget = budget
@@ -637,10 +795,11 @@ export function apply(root, config = {}) {
         payload.budgetStatus = null
         if (budget.day > 0 || budget.month > 0) {
           try {
-            const spend = await Promise.race([
+            const spend = await raceTimeout(
               buildSpend({ ak, sk, endpoint: state.endpoint, accountId: acc.id, cache: state.spendCache }),
-              new Promise((resolve) => setTimeout(() => resolve(null), 25000)),
-            ])
+              25000,
+              null,
+            )
             if (spend) {
               payload.spend = spend
               payload.budgetStatus = budgetStatusOf(budget, spend)
@@ -781,34 +940,67 @@ export function apply(root, config = {}) {
     }
   }
 
-  /** 把已导入的其它电脑快照合并进本机用量；返回带 local / merge 元信息的新对象。 */
-  function mergeImportsInto(payload, allow = true) {
+  /**
+   * 把已导入的其它电脑快照合并进本机用量；返回带 local / merge 元信息的新对象。
+   * 导入快照是全历史、未按云拆分的数据：仅当本次查询 days='all'、cloudScope='all' 且非 full 核对模式时
+   * 才与本机相加；其它口径（最近 N 天 / 仅阿里云 / full=1 / 关闭合并）一律不合并，只保留本机数据。
+   */
+  function mergeImportsInto(payload, allow = true, skipReason = '') {
     const prefs = accounts().prefs || {}
-    const on = allow && (prefs.usageMerge === undefined ? DEFAULT_PREFS.usageMerge : prefs.usageMerge !== false)
+    const prefOn = prefs.usageMerge === undefined ? DEFAULT_PREFS.usageMerge : prefs.usageMerge !== false
     const doc = loadImports()
     const local = { totals: payload.totals || {}, daily: payload.daily || [], models: payload.models || [] }
-    if (!on || doc.items.length === 0) {
+    const items = doc.items.map((it) => ({ machine: it.machine, generatedAt: it.generatedAt, addedAt: it.addedAt, totals: it.totals, range: it.range, note: it.note }))
+    const rangeDays = payload.range && payload.range.days !== undefined ? payload.range.days : 'all'
+    const cloudScope = payload.cloudScope === 'all' ? 'all' : 'aliyun'
+    const fullMode = payload.scopeMode === 'all-history'
+    const importable = doc.items.filter((it) => isFullRangeSnapshot(it))
+    let skip = ''
+    if (!prefOn) skip = 'off'
+    else if (!allow) skip = skipReason || 'disabled'
+    else if (fullMode) skip = 'full'
+    else if (rangeDays !== 'all') skip = 'days'
+    else if (cloudScope !== 'all') skip = 'cloud'
+    else if (doc.items.length === 0) skip = 'empty'
+    else if (importable.length === 0) skip = 'range'
+    const notes = {
+      off: '多机用量合并已关闭，仅显示本机数据',
+      disabled: '当前请求不合并其它电脑快照，仅显示本机数据',
+      full: '全历史核对模式只统计本机实际 token，不合并其它电脑快照',
+      days: '其它电脑快照是全量历史，仅在「全部时间」范围下合并；当前仅显示本机数据',
+      cloud: '其它电脑快照未按云拆分，仅在「全部云」口径下合并；当前仅显示本机数据',
+      range: '已导入的快照不是全历史范围，无法与全量口径合并；当前仅显示本机数据',
+      empty: '',
+    }
+    if (skip) {
       return {
         ...payload,
         local,
         merge: {
-          on,
+          on: prefOn,
           max: MAX_IMPORTS,
           applied: false,
-          items: doc.items.map((it) => ({ machine: it.machine, generatedAt: it.generatedAt, addedAt: it.addedAt, totals: it.totals, range: it.range, note: it.note })),
+          reason: skip,
+          skipped: skip !== 'empty',
+          note: notes[skip] || '',
+          items,
         },
       }
     }
-    const mergedPayload = applySnapshots(payload, doc.items)
+    const mergedPayload = applySnapshots(payload, importable)
     return {
       ...mergedPayload,
       local,
       merge: {
-        on,
+        on: prefOn,
         max: MAX_IMPORTS,
         applied: true,
-        items: doc.items.map((it) => ({ machine: it.machine, generatedAt: it.generatedAt, addedAt: it.addedAt, totals: it.totals, range: it.range, note: it.note })),
-        machines: doc.items.map((it) => it.machine),
+        reason: '',
+        skipped: false,
+        note: '',
+        /* 只有真正参与相加的全历史快照才算「已接入」；局部范围快照会被忽略，不能计入已接入机器。 */
+        items: importable.map((it) => ({ machine: it.machine, generatedAt: it.generatedAt, addedAt: it.addedAt, totals: it.totals, range: it.range, note: it.note })),
+        machines: importable.map((it) => it.machine),
       },
     }
   }
@@ -902,7 +1094,8 @@ export function apply(root, config = {}) {
         saveSnapshots(snapDoc)
       }
     }
-    const mergedDaily = full ? agg.daily : applyToDaily(agg.daily, snapDoc, cloudScope, startKey)
+    /* 快照回填只允许落在本次请求范围 [range.from, range.to] 与统计起点 [startKey, 今天] 的交集内。 */
+    const mergedDaily = full ? agg.daily : applyToDaily(agg.daily, snapDoc, cloudScope, startKey, agg.range && agg.range.from, agg.range && agg.range.to)
 
     /* 账单校准：阿里云账单 T+1 出账，出账后金额不再变，按天永久缓存。 */
     let bills = {}
@@ -916,10 +1109,11 @@ export function apply(root, config = {}) {
         const sk = await resolveSecret(svcCtx, acc.skRef)
         if (ak && sk) {
           /* 首次补齐可能要多打十几次 BSS，限制在 12 秒内返回，剩余的下次刷新继续补。 */
-          const got = await Promise.race([
+          const got = await raceTimeout(
             usageDayBills({ ak, sk, endpoint: state.endpoint, accountId: String(acc.accountId || acc.id), dates: mergedDaily.map((d) => d.date) }),
-            new Promise((resolve) => setTimeout(() => resolve(null), 12000)),
-          ])
+            12000,
+            null,
+          )
           if (got) bills = got
           else billNote = '账单还在后台补齐，稍后刷新即可看到。'
         } else {
@@ -940,7 +1134,7 @@ export function apply(root, config = {}) {
       usageStart: startKey,
       usageStartAuto: boundary.auto,
       usageStartLabel: boundary.label,
-      usageStartAt: new Date(boundary.atMs).toISOString(),
+      usageStartAt: Number.isFinite(boundary.atMs) ? new Date(boundary.atMs).toISOString() : null,
       scopeMode: full ? 'all-history' : 'included',
       rawTotals,
       omitted: { beforeStart, excludedProviders: droppedProviders },
@@ -955,7 +1149,9 @@ export function apply(root, config = {}) {
       pricingUpdatedAt: pricing.updatedAt || null,
       machine: machineLabel(),
     }
-    return full || !merge ? mergeImportsInto(payload, false) : mergeImportsInto(payload)
+    const rangeDays = payload.range && payload.range.days !== undefined ? payload.range.days : days
+    const mergeReason = full ? 'full' : (!merge ? 'disabled' : (rangeDays !== 'all' ? 'days' : (cloudScope !== 'all' ? 'cloud' : '')))
+    return mergeImportsInto(payload, !mergeReason, mergeReason)
   }
 
   const start = (ctx) => {
@@ -1363,8 +1559,9 @@ export function apply(root, config = {}) {
           }
           const cloud = url.searchParams.get('cloud') === 'all' ? 'all' : 'aliyun'
           if (url.searchParams.get('snapshot') === '1') {
-            /* 导出本机用量快照：只含本机会话统计，不含已导入的其它电脑。 */
-            const local = await usagePayload({ days, force: url.searchParams.get('refresh') === '1', cloud, merge: false })
+            /* 导出本机用量快照：只含本机会话统计，不含已导入的其它电脑。
+             * 固定为「全历史 + 全部云」口径（与导入合并的前提一致），避免导出仅阿里云/仅最近 N 天的子集后被当成全量相加。 */
+            const local = await usagePayload({ days: 'all', force: url.searchParams.get('refresh') === '1', cloud: 'all', merge: false })
             json(res, 200, { ok: true, snapshot: buildSnapshot(local, { machine: machineLabel() }) })
             return
           }

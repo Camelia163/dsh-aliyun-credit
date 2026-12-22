@@ -148,6 +148,19 @@ async function fetchStub(url, opts) {
         local: { totals: usageBase.totals, daily: usageBase.daily, models: usageBase.models },
       })
     }
+    if (usageMode === 'mergeSkipped') {
+      const imported = { machine: 'B-PC', generatedAt: '2026-12-20T10:00:00.000Z', addedAt: '2026-12-20T11:00:00.000Z', totals: { calls: 3, totalTokens: 1000, estimatedCost: 0.5 }, note: '' }
+      return response({
+        ...usageBase,
+        machine: 'TEST-PC',
+        merge: {
+          on: true, max: 12, applied: false, reason: 'days', skipped: true,
+          note: '其它电脑快照是全量历史，仅在「全部时间」范围下合并；当前仅显示本机数据',
+          items: [imported],
+        },
+        local: { totals: usageBase.totals, daily: usageBase.daily, models: usageBase.models },
+      })
+    }
     return response({ ...usageBase, machine: 'TEST-PC', fromCache: url.includes('days=30'), merge: { on: true, max: 12, applied: false, items: [] }, local: { totals: usageBase.totals, daily: usageBase.daily, models: usageBase.models } })
   }
   return response({ ok: true })
@@ -729,6 +742,28 @@ await ok('v1.9.0 长表格默认折叠，点标题展开后再折叠', async () 
   await settle()
   assert.equal(all(card(tree(), '模型用量与估算')).filter((n) => n.type === 'tr').length, 0)
 })
+await ok('v1.17.0 折叠标题只响应自身按键：内部按钮的 Enter 不会折叠卡片', async () => {
+  const headOf = (c) => all(c).find((n) => typeof n.props.className === 'string' && n.props.className.split(/\s+/).includes('dac-collhead'))
+  const c0 = await expand('多机用量合并')
+  let head = headOf(c0)
+  assert.ok(head, '应有折叠标题')
+  assert.equal(head.props['aria-expanded'], 'true', '卡片应已展开')
+  const inner = all(c0).find((n) => n.type === 'button' && n !== head)
+  assert.ok(inner, '展开后的卡片内应有操作按钮')
+  head.props.onKeyDown({ key: 'Enter', preventDefault() {}, target: inner, currentTarget: head })
+  await settle()
+  let c1 = card(tree(), '多机用量合并')
+  assert.equal(headOf(c1).props['aria-expanded'], 'true', '内部按钮的 Enter 冒泡到标题不应折叠卡片')
+  head = headOf(c1)
+  head.props.onKeyDown({ key: 'Enter', preventDefault() {}, target: head, currentTarget: head })
+  await settle()
+  c1 = card(tree(), '多机用量合并')
+  assert.equal(headOf(c1).props['aria-expanded'], 'false', '标题自身按 Enter 应折叠')
+  head = headOf(c1)
+  head.props.onKeyDown({ key: ' ', preventDefault() {}, target: head, currentTarget: head })
+  await settle()
+  assert.equal(headOf(card(tree(), '多机用量合并')).props['aria-expanded'], 'true', '标题自身按空格应展开')
+})
 await ok('会话搜索框按标题过滤并显示匹配数，清空后恢复', async () => {
   const inp = all(tree()).find((n) => n.type === 'input' && n.props.type === 'search')
   assert.ok(inp, '应有会话搜索框')
@@ -849,6 +884,33 @@ await ok('用量页合并生效时给出提示，且统计数值取合并后的'
   const txt = textOf(root)
   assert.ok(txt.includes('已合并 1 台其它电脑的用量'), '应有合并提示：' + txt.slice(0, 400))
   assert.ok(txt.includes('8'), '调用次数应为合并后的 8')
+  usageMode = 'ok'
+})
+await ok('v1.17.0 快照因口径不符未合并时：卡片与用量页都说明原因，不再显示「已合并」', async () => {
+  const imported = { machine: 'B-PC', generatedAt: '2026-12-20T10:00:00.000Z', addedAt: '2026-12-20T11:00:00.000Z', totals: { calls: 3, totalTokens: 1000, estimatedCost: 0.5 } }
+  const note = '其它电脑快照是全量历史，仅在「全部时间」范围下合并；当前仅显示本机数据'
+  mount(t.MergeCard, {
+    data: {
+      machine: 'TEST-PC',
+      totals: { calls: 5, totalTokens: 1500000, estimatedCost: 1.23 },
+      local: { totals: { calls: 5, totalTokens: 1500000, estimatedCost: 1.23 } },
+      merge: { on: true, max: 12, applied: false, reason: 'days', skipped: true, note, items: [imported] },
+    },
+    onChanged: () => {},
+  })
+  await settle()
+  const c = await expand('多机用量合并')
+  const cardText = textOf(c)
+  assert.ok(cardText.includes('已导入 1 台其它电脑'), '未合并时标题应显示已导入台数：' + cardText.slice(0, 160))
+  assert.ok(cardText.includes('当前口径不合并'), '标题应标明当前口径不合并')
+  assert.ok(cardText.includes(note), '卡片内应显示后端返回的未合并原因')
+  usageMode = 'mergeSkipped'
+  mount(t.UsageView, { refreshNonce: 0 })
+  await settle()
+  const txt = textOf(tree())
+  assert.ok(txt.includes(note), '用量页应提示未合并原因：' + txt.slice(0, 500))
+  assert.ok(!txt.includes('已合并 1 台其它电脑的用量'), '未合并时不应显示已合并提示')
+  assert.ok(txt.includes('5'), '统计应保持本机数据')
   usageMode = 'ok'
 })
 

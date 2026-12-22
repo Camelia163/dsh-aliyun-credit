@@ -18,6 +18,18 @@ let def = null
 const fetchLog = []
 let settingsAccounts = []
 let currentSettings = null
+/* v1.17.0 新增：按用例注入的异步处理器与下载捕获 */
+let overviewHandler = null
+let flowsHandler = null
+let holidayParseHandler = null
+let holidayImportHandler = null
+const downloads = []
+
+function deferred() {
+  let resolve, reject
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
 
 function makeFetchResponse(obj) { return { ok: true, json: async () => obj } }
 
@@ -47,7 +59,13 @@ function makeSettings() {
 
 const sandbox = {
   window: { __ModuleLoader__: { load(m) { def = m } }, confirm: () => true },
-  document: { addEventListener() {}, removeEventListener() {} },
+  document: {
+    addEventListener() {}, removeEventListener() {},
+    createElement() { return { click() {}, style: {}, setAttribute() {} } },
+    body: { appendChild() {}, removeChild() {} },
+  },
+  Blob: class { constructor(parts, opts) { this.parts = parts; this.type = (opts && opts.type) || '' } },
+  URL: { createObjectURL(blob) { downloads.push(blob); return 'blob:test-' + downloads.length }, revokeObjectURL() {} },
   console,
   setTimeout,
   clearTimeout,
@@ -69,6 +87,7 @@ const sandbox = {
       }
       if (body.action === 'update') return makeFetchResponse({ ok: true })
       if (body.action === 'holiday-parse') {
+        if (holidayParseHandler) return holidayParseHandler(body)
         const asked = Number(body.year)
         const valid = Number.isInteger(asked) && asked >= 2024 && asked <= 2100
         const m = /(\d{4})\s*年\s*(?:部分)?\s*节假日/.exec(String(body.text || ''))
@@ -78,6 +97,7 @@ const sandbox = {
         return makeFetchResponse({ ok: true, year, detectedYear: detected, requestedYear: valid ? asked : null, yearSource: detected ? 'text' : (valid ? 'input' : null), yearCorrected: !!(valid && detected && detected !== asked), days, count: days.length, warnings: days.length ? [] : ['请在年份里填 2024–2100 年，或保留通知标题'] })
       }
       if (body.action === 'holiday-import') {
+        if (holidayImportHandler) return holidayImportHandler(body)
         return makeFetchResponse({ ok: true, year: Number(body.year), count: (body.dates || []).length || 2, days: body.dates || [] })
       }
       if (body.action === 'holiday-remove') return makeFetchResponse({ ok: true })
@@ -88,6 +108,8 @@ const sandbox = {
       return makeFetchResponse({ ok: true })
     }
     if (url === '/dsh-aliyun-credit/settings.json') return makeFetchResponse(makeSettings())
+    if (String(url).startsWith('/dsh-aliyun-credit/overview.json') && overviewHandler) return overviewHandler(url, opts)
+    if (String(url).startsWith('/dsh-aliyun-credit/flows.json')) return flowsHandler ? flowsHandler(url) : makeFetchResponse({ ok: true, days: [], items: [], errors: [] })
     return makeFetchResponse({ ok: true })
   },
 }
@@ -316,6 +338,38 @@ await ok('无券时大卡片显示空态但保留标题与刷新', () => {
   const cards = byClass(empty, 'dac-card').filter((c) => textOf(c).includes('代金券'))
   assert.ok(cards.length >= 1)
   assert.ok(textOf(empty).includes('刷新'))
+})
+await ok('payload.data 为空时明细页不崩溃：显示错误原因与重试按钮', () => {
+  rt.slots.length = 0
+  let retried = 0
+  const bad = render(t.DetailView, {
+    payload: { ok: false, errors: [{ message: 'RAM 凭证已失效' }], data: null },
+    loading: false, error: null, onRefresh: () => { retried++ }, onGoSettings: () => {},
+  })
+  assert.ok(textOf(bad).includes('读取失败'), '应显示读取失败标题')
+  assert.ok(textOf(bad).includes('RAM 凭证已失效'), '应显示宿主返回的错误原因')
+  const retry = button(bad, '重试')
+  assert.ok(retry, '应有重试按钮')
+  retry.props.onClick()
+  assert.equal(retried, 1, '点重试应触发 onRefresh')
+})
+await ok('data 与 errors 都为空时明细页也给出兜底提示', () => {
+  rt.slots.length = 0
+  const bad = render(t.DetailView, { payload: { ok: true }, loading: false, error: null, onRefresh: () => {}, onGoSettings: () => {} })
+  assert.ok(textOf(bad).includes('读取失败') && textOf(bad).includes('未知错误'))
+})
+await ok('预算花费不完整（partial）时明细页提示花费可能偏小', () => {
+  rt.slots.length = 0
+  const part = render(t.DetailView, {
+    payload: {
+      fetchedAt: new Date(now).toISOString(),
+      data: { total: 0, cash: 0, credit: 0, couponCounted: 0, couponTotal: 0, couponNominal: 0, couponCount: 0, coupons: [], couponGroups: [], couponExclude: [] },
+      budget: { day: 10, month: 20 }, spend: { day: 1, month: 2, partial: true },
+      budgetStatus: { dayOver: false, monthOver: false, dayPct: 10, monthPct: 10 },
+    },
+    loading: false, error: null, onRefresh: () => {}, onGoSettings: () => {},
+  })
+  assert.ok(textOf(part).includes('部分日期的账单没有取到'), '部分日期失败时应提示花费偏小')
 })
 
 /* ============================================================
@@ -919,6 +973,287 @@ await ok('重新从设置接口加载时，真实 fetch 路径会把 holidays / 
   assert.ok(txt.includes('2028 年') && txt.includes('其中 2028 年来自外部年度表'))
   assert.ok(!txt.includes('正在读取节假日年度表') && !txt.includes('还没有外部年度数据'), '不应停在读取中或误报没有外部数据')
   assert.ok(textOf(sv).includes('当前为闲时（5 折），5 小时 后转入忙时（原价）'), '当前时段与倒计时应显示真实数据')
+})
+
+/* ============================================================
+ * 8) v1.17.0 流水页：口径、导出、现金回退
+ * ============================================================ */
+console.log('[8] 流水页口径与导出')
+const flowsFixture = {
+  ok: true,
+  days: ['2026-12-19', '2026-12-20'],
+  errors: [],
+  items: [
+    { date: '2026-12-19', model: 'deepseek', product: '百炼', tokenType: 'input_token_peak', usage: 100, usageUnit: '千tokens', gross: 1, coupon: 0.5, cash: null, payable: 0.5, prepaid: 0, pkg: 0 },
+    { date: '2026-12-19', product: 'ECS', usage: 3, usageUnit: '次', gross: 5, coupon: 0, cash: null, payable: 5, prepaid: 0, pkg: 0 },
+    { date: '2026-12-20', model: 'other-model', product: '百炼', tokenType: 'input_token_peak', usage: 50, usageUnit: '千tokens', gross: 0.5, coupon: 0, cash: 0.5, payable: 0.5, prepaid: 0, pkg: 0 },
+  ],
+}
+const csvOf = (blob) => String(blob.parts[0]).replace(/^\ufeff/, '')
+
+await ok('用量口径只累计主导单位：千tokens 不与「次」相加，模型排行与峰谷卡同口径', () => {
+  const u = t.aggregateFlows(flowsFixture, 'all', 'usage', 'all')
+  assert.equal(u.unitLabel, '千tokens')
+  assert.equal(u.total, 150, '3 次不应加进 150 千tokens')
+  assert.equal(u.list[0].value, 100)
+  assert.equal(u.list[0].usage, 100)
+  const mv = Object.fromEntries(u.models.map((m) => [m.model, m.value]))
+  assert.equal(mv.deepseek, 100)
+  assert.equal(mv['other-model'], 50)
+  assert.equal(mv.ECS, 0, '其它单位的模型保留条目但数值为 0，可单独选中查看')
+  const sp = t.splitPeriods(flowsFixture, 'all', 'usage', 'all')
+  assert.equal(sp.peak.value, 150)
+  assert.equal(sp.peak.usage, 150)
+  assert.equal(sp.peak.unitLabel, '千tokens')
+  assert.equal(sp.unknown.value, 0)
+  assert.equal(sp.unknown.rows, 0)
+})
+await ok('现金列缺失时回退到应付金额：汇总、峰谷卡、导出口径一致', () => {
+  const m = t.aggregateFlows(flowsFixture, 'cash', 'money', 'all')
+  assert.equal(m.total, 6)
+  assert.equal(m.list[0].value, 5.5)
+  assert.equal(m.list[0].cash, 5.5, '12-19 的现金应为 0.5 + 5')
+  assert.equal(m.list[0].mainUsage, 100, '金额口径下导出用量列只取主导单位')
+  const sp = t.splitPeriods(flowsFixture, 'cash', 'money', 'all')
+  assert.equal(sp.peak.cash, 1, '峰段现金 0.5 + 0.5')
+  assert.equal(sp.unknown.cash, 5)
+})
+
+rt.slots.length = 0
+t.ui.accountId = null
+t.ui.exportFmt = 'csv'
+t.store.payload = { ok: true, data: { coupons: [], couponExclude: [] } }
+t.store.error = null
+t.store.loading = false
+t.store.inflight = null
+flowsHandler = () => makeFetchResponse(flowsFixture)
+let fv = render(t.FlowsView, { onGoSettings: () => {} })
+fv = render(t.FlowsView, { onGoSettings: () => {} })
+button(fv, '刷新').props.onClick()
+await tick()
+fv = render(t.FlowsView, { onGoSettings: () => {} })
+const fldByLabel = (root, label) => byClass(root, 'dac-fld').find((f) => all(f).some((n) => typeof n.props.className === 'string' && n.props.className.split(/\s+/).includes('dac-fldlab') && textOf(n).trim() === label))
+const selBtnOf = (root, label) => all(fldByLabel(root, label)).find((n) => n.type === 'button' && typeof n.props.className === 'string' && n.props.className.split(/\s+/).includes('dac-selbtn'))
+
+await ok('金额口径导出汇总：列名带单位，金额列格式正确，用量列不混单位', () => {
+  assert.ok(textOf(fv).includes('6.50'), '金额合计应为 6.50')
+  downloads.length = 0
+  button(fv, '导出汇总').props.onClick()
+  assert.equal(downloads.length, 1, '应触发下载')
+  const lines = csvOf(downloads[0]).split('\r\n')
+  assert.deepEqual(lines[0].split(','), ['日期', '金额（元）', '用量（千tokens）', '原价', '代金券', '现金', '储值卡', '资源包'])
+  assert.deepEqual(lines[1].split(','), ['2026-12-19', '6', '100', '6', '0.5', '5.5', '0', '0'])
+  assert.deepEqual(lines[2].split(','), ['2026-12-20', '0.5', '50', '0.5', '0', '0.5', '0', '0'])
+  assert.deepEqual(lines[3].split(','), ['合计', '6.5', '', '6.5', '0.5', '6', '0', '0'])
+})
+await ok('自绘下拉键盘可用：方向键打开/移动高亮，Esc 关闭，Enter 选中', () => {
+  const fire = (label, key) => {
+    selBtnOf(fv, label).props.onKeyDown({ key, preventDefault() {} })
+    fv = render(t.FlowsView, { onGoSettings: () => {} })
+  }
+  fire('口径', 'ArrowDown')
+  assert.equal(byClass(fv, 'dac-selpop').length, 1, 'ArrowDown 应打开弹层')
+  assert.equal(byClass(fv, 'dac-selopt')[0].props['data-active'], '1', '当前项应高亮')
+  fire('口径', 'Escape')
+  assert.equal(byClass(fv, 'dac-selpop').length, 0, 'Esc 应关闭弹层')
+  fire('口径', 'Enter')
+  assert.equal(byClass(fv, 'dac-selpop').length, 1, 'Enter 应打开弹层')
+  fire('口径', 'ArrowDown')
+  assert.equal(byClass(fv, 'dac-selopt')[1].props['data-active'], '1', 'ArrowDown 应移到下一项')
+  fire('口径', 'Enter')
+  assert.equal(byClass(fv, 'dac-selpop').length, 0, 'Enter 选中后应关闭')
+  assert.ok(textOf(fldByLabel(fv, '口径')).includes('用量'), '应切换为用量口径')
+})
+await ok('用量口径导出汇总：不再出现「金额」列，用量列标明主导单位', () => {
+  downloads.length = 0
+  button(fv, '导出汇总').props.onClick()
+  assert.equal(downloads.length, 1)
+  const lines = csvOf(downloads[0]).split('\r\n')
+  assert.deepEqual(lines[0].split(','), ['日期', '用量（千tokens）', '原价', '代金券', '现金', '储值卡', '资源包'])
+  assert.ok(!lines[0].includes('金额（元）'))
+  assert.deepEqual(lines[1].split(','), ['2026-12-19', '100', '1', '0.5', '0.5', '0', '0'])
+  assert.deepEqual(lines[2].split(','), ['2026-12-20', '50', '0.5', '0', '0.5', '0', '0'])
+  assert.deepEqual(lines[3].split(','), ['合计', '150', '1.5', '0.5', '1', '0', '0'])
+})
+await ok('导出券清单从 overview.data 取券，能导出真实券；无券时给出提示', () => {
+  t.store.payload = { ok: true, data: { coupons: [{ no: 'c1', name: '测试券', category: 'voucher', nominal: 300, balance: 294.13 }], couponExclude: [] } }
+  fv = render(t.FlowsView, { onGoSettings: () => {} })
+  downloads.length = 0
+  button(fv, '导出券清单').props.onClick()
+  assert.equal(downloads.length, 1, '有券时应触发下载')
+  const txt = csvOf(downloads[0])
+  assert.ok(txt.includes('券名称') && txt.includes('测试券') && txt.includes('294.13'), '导出内容应含真实券')
+  t.store.payload = { ok: true, data: { coupons: [], couponExclude: [] } }
+  fv = render(t.FlowsView, { onGoSettings: () => {} })
+  downloads.length = 0
+  button(fv, '导出券清单').props.onClick()
+  fv = render(t.FlowsView, { onGoSettings: () => {} })
+  assert.equal(downloads.length, 0, '无券时不应下载')
+  assert.ok(textOf(fv).includes('还没有代金券数据'), '应提示先刷新拉取')
+})
+
+/* ============================================================
+ * 9) v1.17.0 切筛选不显示旧数据、切账号/强制刷新竞态
+ * ============================================================ */
+console.log('[9] 流水筛选与账号切换竞态')
+await ok('切时间范围后旧数据不再套新标签，响应回来才显示新数据', async () => {
+  rt.slots.length = 0
+  t.ui.accountId = null
+  t.ui.exportFmt = 'csv'
+  t.store.payload = { ok: true, data: { coupons: [], couponExclude: [] } }
+  let d7 = deferred()
+  flowsHandler = () => d7.promise
+  let f = render(t.FlowsView, { onGoSettings: () => {} })
+  f = render(t.FlowsView, { onGoSettings: () => {} })
+  button(f, '刷新').props.onClick()
+  f = render(t.FlowsView, { onGoSettings: () => {} })
+  assert.ok(textOf(f).includes('正在按天拉取账单'), '请求中应显示加载提示')
+  d7.resolve(makeFetchResponse(flowsFixture))
+  await tick()
+  f = render(t.FlowsView, { onGoSettings: () => {} })
+  assert.ok(textOf(f).includes('6.50'), '近 7 天数据应显示')
+  // 时间范围：近 7 天(索引0) → ArrowDown 移到近 30 天(索引1) → Enter
+  const fireSel = (label, key) => {
+    selBtnOf(f, label).props.onKeyDown({ key, preventDefault() {} })
+    f = render(t.FlowsView, { onGoSettings: () => {} })
+  }
+  fireSel('时间范围', 'ArrowDown')
+  fireSel('时间范围', 'ArrowDown')
+  fireSel('时间范围', 'Enter')
+  assert.ok(textOf(f).includes('近 30 天'), '应切到近 30 天')
+  const d30 = deferred()
+  flowsHandler = () => d30.promise
+  button(f, '刷新').props.onClick()
+  f = render(t.FlowsView, { onGoSettings: () => {} })
+  const pendingText = textOf(f)
+  assert.ok(!pendingText.includes('6.50'), '新范围请求未回来前不能显示旧范围的 6.50')
+  assert.ok(pendingText.includes('正在按天拉取账单'), '应显示加载提示')
+  d30.resolve(makeFetchResponse({ ok: true, days: ['2026-12-01'], errors: [], items: [
+    { date: '2026-12-01', model: 'new-model', product: '百炼', tokenType: 'input_token_peak', usage: 10, usageUnit: '千tokens', gross: 9, coupon: 0, cash: 9, payable: 9, prepaid: 0, pkg: 0 },
+  ] }))
+  await tick()
+  f = render(t.FlowsView, { onGoSettings: () => {} })
+  assert.ok(textOf(f).includes('9.00'), '新范围数据应显示 9.00')
+  assert.ok(!textOf(f).includes('6.50'), '旧范围合计不应残留')
+})
+await ok('切账号：旧账号的慢响应不会覆盖新账号的载荷', async () => {
+  const calls = []
+  const dA = deferred()
+  const dB = deferred()
+  overviewHandler = (url) => { calls.push(url); return String(url).includes('account=ram-b') ? dB.promise : dA.promise }
+  t.store.payload = { ok: true, data: { total: 1 }, account: { id: 'ram-a' } }
+  t.store.error = null
+  t.store.loading = false
+  t.store.inflight = null
+  t.ui.accountId = 'ram-a'
+  const pA = t.load(false)
+  assert.equal(calls.length, 1)
+  t.setAccount('ram-b')
+  assert.equal(calls.length, 2, '切账号应重新请求 overview')
+  assert.equal(t.store.payload, null, '切账号后应先清掉旧账号载荷')
+  assert.equal(t.store.loading, true)
+  dB.resolve(makeFetchResponse({ ok: true, data: { total: 20 }, account: { id: 'ram-b' } }))
+  await tick()
+  assert.equal(t.store.payload.account.id, 'ram-b')
+  assert.equal(t.store.loading, false)
+  dA.resolve(makeFetchResponse({ ok: true, data: { total: 1 }, account: { id: 'ram-a' } }))
+  await tick()
+  assert.equal(t.store.payload.account.id, 'ram-b', '旧账号响应必须被忽略')
+  assert.equal(t.store.payload.data.total, 20)
+  assert.equal(t.store.inflight, null)
+  await pA
+})
+await ok('强制刷新不复用普通轮询的在途请求，且只有最新请求能落地', async () => {
+  const calls = []
+  const d1 = deferred()
+  const d2 = deferred()
+  let n = 0
+  overviewHandler = (url) => { calls.push(url); return (n++ === 0 ? d1 : d2).promise }
+  t.store.payload = null
+  t.store.error = null
+  t.store.loading = true
+  t.store.inflight = null
+  t.ui.accountId = 'ram-c'
+  const p1 = t.load(false)
+  const p1b = t.load(false)
+  assert.equal(calls.length, 1, '普通轮询应复用同一在途请求')
+  assert.equal(p1, p1b)
+  const p2 = t.load(true)
+  assert.equal(calls.length, 2, '强制刷新应另发请求')
+  assert.ok(calls[1].includes('refresh=1'))
+  d2.resolve(makeFetchResponse({ ok: true, data: { total: 99 }, account: { id: 'ram-c' } }))
+  await tick()
+  assert.equal(t.store.payload.data.total, 99)
+  assert.equal(t.store.loading, false)
+  d1.resolve(makeFetchResponse({ ok: true, data: { total: 11 }, account: { id: 'ram-c' } }))
+  await tick()
+  assert.equal(t.store.payload.data.total, 99, '被顶替的旧请求后到也不能覆盖')
+  await Promise.all([p1, p2])
+  overviewHandler = null
+  flowsHandler = null
+  t.store.inflight = null
+  t.store.loading = false
+})
+
+/* ============================================================
+ * 10) v1.17.0 节假日导入弹窗：提示可见、解析/保存 busy 分开
+ * ============================================================ */
+console.log('[10] 节假日导入弹窗')
+rt.slots.length = 0
+t.accStore.prefs = makeSettings().prefs
+t.accStore.holidays = makeSettings().holidays
+t.accStore.schedule = makeSettings().schedule
+let hs = render(t.SettingsView)
+hs = render(t.SettingsView)
+button(hs, '导入节假日').props.onClick()
+hs = render(t.SettingsView)
+all(hs).find((n) => n.type === 'textarea' && n.props.rows === 8).props.onChange({ target: { value: '国务院办公厅关于2026年部分节假日安排的通知\n一、元旦：1月1日至3日放假。' } })
+hs = render(t.SettingsView)
+
+await ok('解析失败的提示显示在弹窗内部，而不是只出现在被遮住的设置页上', async () => {
+  holidayParseHandler = () => makeFetchResponse({ ok: false, error: '没有识别到年份，请补全年份' })
+  button(hs, '解析').props.onClick()
+  await tick()
+  hs = render(t.SettingsView)
+  const m = modalEl(hs)
+  assert.ok(m, '弹窗应保持打开')
+  assert.ok(textOf(m).includes('没有识别到年份，请补全年份'), '错误提示应在弹窗内可见')
+  holidayParseHandler = null
+})
+await ok('解析进行中只显示「解析中…」，保存按钮保持「保存」文案且禁用', async () => {
+  const dParse = deferred()
+  holidayParseHandler = () => dParse.promise
+  button(hs, '解析').props.onClick()
+  hs = render(t.SettingsView)
+  assert.ok(button(hs, '解析中…'), '解析按钮应显示解析中…')
+  const saveBtn = button(hs, '保存')
+  assert.ok(saveBtn, '保存按钮应保持「保存」文案')
+  assert.equal(saveBtn.props.disabled, true, '解析期间保存按钮应禁用')
+  assert.equal(button(hs, '保存中…'), undefined, '解析时不能误显示保存中…')
+  dParse.resolve(makeFetchResponse({ ok: true, year: 2026, days: ['2026-01-01', '2026-01-02'], count: 2, warnings: [], yearSource: 'text' }))
+  await tick()
+  hs = render(t.SettingsView)
+  assert.ok(button(hs, '解析'), '解析结束后恢复为「解析」')
+  assert.ok(textOf(hs).includes('已识别 2 天'))
+  holidayParseHandler = null
+})
+await ok('保存进行中只显示「保存中…」，解析按钮保持「解析」文案且禁用；保存失败提示也在弹窗内', async () => {
+  const dSave = deferred()
+  holidayImportHandler = () => dSave.promise
+  button(hs, '保存').props.onClick()
+  hs = render(t.SettingsView)
+  assert.ok(button(hs, '保存中…'), '保存按钮应显示保存中…')
+  const parseBtn = button(hs, '解析')
+  assert.ok(parseBtn, '解析按钮应保持「解析」文案')
+  assert.equal(parseBtn.props.disabled, true, '保存期间解析按钮应禁用')
+  assert.equal(button(hs, '解析中…'), undefined, '保存时不能误显示解析中…')
+  dSave.resolve(makeFetchResponse({ ok: false, error: '写文件失败：磁盘只读' }))
+  await tick()
+  hs = render(t.SettingsView)
+  const m = modalEl(hs)
+  assert.ok(m, '保存失败后弹窗应保持打开')
+  assert.ok(textOf(m).includes('写文件失败：磁盘只读'), '保存失败提示应在弹窗内可见')
+  holidayImportHandler = null
 })
 
 console.log('\n全部通过：' + passed + ' 项')

@@ -102,7 +102,10 @@ function AccountPickers({ accs }) {
 
     /** 切换查看的账号：先写后端 active，再按新账号重新拉一次余额。 */
     function setAccount(id) {
+      const changed = ui.accountId !== id
       ui.accountId = id
+      /* 换了 RAM 用户就先把旧账号的载荷清掉，避免新账号名称下短暂显示旧账号余额。 */
+      if (changed) { store.payload = null; store.loading = true; store.error = null }
       fetch(SETTINGS_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -120,20 +123,31 @@ function AccountPickers({ accs }) {
     }
 
     function load(force) {
-      if (store.inflight) return store.inflight
+      const acct = ui.accountId || ''
+      const existing = store.inflight
+      /* 同一账号的普通轮询可以搭在途请求的便车；强制刷新必须重新发，旧请求的响应作废。 */
+      if (existing && existing.accountId === acct && (existing.force || !force)) return existing.promise
       const qs = []
       if (force) qs.push('refresh=1')
-      if (ui.accountId) qs.push('account=' + encodeURIComponent(ui.accountId))
-      store.inflight = fetch(OVERVIEW_URL + (qs.length ? '?' + qs.join('&') : ''), { cache: 'no-store' })
+      if (acct) qs.push('account=' + encodeURIComponent(acct))
+      const record = { accountId: acct, force: !!force, promise: null }
+      record.promise = fetch(OVERVIEW_URL + (qs.length ? '?' + qs.join('&') : ''), { cache: 'no-store' })
         .then((res) => res.json())
         .then((payload) => {
+          if (store.inflight !== record) return
           store.payload = payload
           store.error = null
           if (!ui.accountId && payload && payload.account && payload.account.id) ui.accountId = payload.account.id
         })
-        .catch((err) => { store.error = String((err && err.message) || err) })
-        .then(() => { store.loading = false; store.inflight = null; emit() })
-      return store.inflight
+        .catch((err) => { if (store.inflight === record) store.error = String((err && err.message) || err) })
+        .then(() => {
+          if (store.inflight !== record) return
+          store.loading = false
+          store.inflight = null
+          emit()
+        })
+      store.inflight = record
+      return record.promise
     }
 
     function startPolling() {
@@ -341,6 +355,8 @@ function AccountPickers({ accs }) {
     }
     const couponFileName = () => 'aliyun-coupons-' + new Date().toISOString().slice(0, 10) + '.xlsx'
     const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0 }
+    /** 现金列缺失（旧数据/部分账单行为空）时回退到应付金额，汇总卡、明细、导出必须用同一口径。 */
+    const cashOf = (it) => num(it && it.cash) || num(it && it.payable)
     const pickData = (payload) => (payload && payload.data) || null
 
     /* ------------------------------------------------------------ 峰/谷时段 */
@@ -376,32 +392,49 @@ function AccountPickers({ accs }) {
       const items = (payload && payload.items) || []
       const acc = ACCOUNTS.find((a) => a.key === accountKey) || ACCOUNTS[0]
       const usageMode = metric === 'usage'
-      const bucket = () => ({ value: 0, usage: 0, gross: 0, coupon: 0, cash: 0, prepaid: 0, pkg: 0, rows: 0, units: new Map() })
-      const out = { peak: bucket(), offpeak: bucket(), unknown: bucket() }
+      const pool = []
       for (const it of items) {
         if (modelKey && modelKey !== 'all' && it.model !== modelKey) continue
         const share = acc.pick(it)
         const isFree = !!it.free
         if (usageMode && accountKey !== 'all' && (isFree || !(share > 0))) continue
+        pool.push({ it, share })
+      }
+      /* 用量口径先按筛选后的全部行定主导单位，其它单位整行不计入，避免千tokens与「次」相加。 */
+      let mainUnit = ''
+      if (usageMode) {
+        const totals = new Map()
+        for (const { it } of pool) {
+          const u = it.usageUnit || '次'
+          totals.set(u, (totals.get(u) || 0) + num(it.usage))
+        }
+        let best = -1
+        for (const [u, v] of totals) if (v > best) { best = v; mainUnit = u }
+      }
+      const bucket = () => ({ value: 0, usage: 0, gross: 0, coupon: 0, cash: 0, prepaid: 0, pkg: 0, rows: 0, units: new Map() })
+      const out = { peak: bucket(), offpeak: bucket(), unknown: bucket() }
+      for (const { it, share } of pool) {
+        const u = it.usageUnit || '次'
+        if (usageMode && u !== mainUnit) continue
         const tt = String(it.tokenType || '')
         const key = /offpeak$/i.test(tt) ? 'offpeak' : /peak$/i.test(tt) ? 'peak' : 'unknown'
         const b = out[key]
         b.rows += 1
         b.value += usageMode ? num(it.usage) : share
-        b.usage += num(it.usage)
         b.gross += num(it.gross)
         b.coupon += num(it.coupon)
-        b.cash += num(it.cash) || num(it.payable)
+        b.cash += cashOf(it)
         b.prepaid += num(it.prepaid)
         b.pkg += num(it.pkg)
-        const u = it.usageUnit || '次'
         b.units.set(u, (b.units.get(u) || 0) + num(it.usage))
       }
       for (const k of Object.keys(out)) {
         let best = -1
         let label = ''
         for (const [u, v] of out[k].units) if (v > best) { best = v; label = u }
-        out[k].unitLabel = label || '次'
+        out[k].unitLabel = usageMode ? (mainUnit || '次') : (label || '次')
+        /* 只展示主导单位的用量；同一格里的其它单位不混加。 */
+        out[k].usage = out[k].units.get(out[k].unitLabel) || 0
       }
       return out
     }
@@ -511,12 +544,14 @@ function AccountPickers({ accs }) {
       '.dac-selbtn:hover{border-color:var(--dsw-alias-border-l2,rgba(127,127,127,.5))}',
       '.dac-selbtn[data-open="1"]{border-color:var(--dsw-alias-border-l2,rgba(127,127,127,.5))}',
       '.dac-selbtn:focus{outline:none}',
+      '.dac-selbtn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#4c8dff);outline-offset:1px}',
       '.dac-selcur{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.dac-selarrow{color:var(--dsw-alias-label-secondary,#9aa4b2);font-size:9px;line-height:1;transition:transform .12s}',
       '.dac-selbtn[data-open="1"] .dac-selarrow{transform:rotate(180deg)}',
       '.dac-selpop{position:absolute;z-index:40;top:calc(100% + 5px);left:0;min-width:100%;max-width:340px;padding:4px;background:var(--dsw-alias-bg-layer-3,#252a31);border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.22));border-radius:8px;box-shadow:0 10px 26px rgba(0,0,0,.16);max-height:264px;overflow:auto}',
       '.dac-selopt{display:flex;align-items:center;gap:8px;width:100%;padding:6px 8px;border:none;background:transparent;color:var(--dsw-alias-label-primary,#e8ecf4);font-family:inherit;font-size:12.5px;text-align:left;border-radius:6px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '.dac-selopt:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.16))}',
+      '.dac-selopt[data-active="1"]{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.16))}',
       '.dac-selopt[data-on="1"]{color:var(--dsw-alias-brand-primary,#4c8dff)}',
       '.dac-check{margin-left:auto;padding-left:10px;color:var(--dsw-alias-brand-primary,#4c8dff);font-size:12px}',
       '.dac-chart{position:relative;margin:2px 0 6px}',
@@ -648,6 +683,7 @@ function AccountPickers({ accs }) {
       '.dac-btn.dac-primary:hover{background:#3e7ff0}',
       /* 卡片折叠头（抽屉式） */
       '.dac-collhead{display:flex;align-items:center;gap:8px;width:100%;border:none;background:transparent;color:inherit;cursor:pointer;padding:0;text-align:left;font:inherit}',
+      '.dac-collhead:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#4c8dff);outline-offset:3px;border-radius:6px}',
       '.dac-collhead:hover .dac-h{color:var(--dsw-alias-label-primary,#e8ecf4)}',
       '.dac-collhead .dac-h{margin:0}',
       '.dac-collsub{font-size:11.5px;color:var(--dsw-alias-label-secondary,#9aa4b2);font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
@@ -678,7 +714,13 @@ function AccountPickers({ accs }) {
       return h('div', { className: 'dac-card' + (open ? '' : ' dac-collapsed'), 'data-collapse': id },
         h('div', { className: 'dac-collhead', role: 'button', tabIndex: 0, 'aria-expanded': open ? 'true' : 'false',
           onClick: () => setOpen((v) => !v),
-          onKeyDown: (e) => { if (e && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault && e.preventDefault(); setOpen((v) => !v) } } },
+          onKeyDown: (e) => {
+            if (!e || (e.key !== 'Enter' && e.key !== ' ')) return
+            /* 只响应标题栏自身获得焦点时的按键；内部「刷新」等按钮的 Enter 冒泡上来不能折叠卡片。 */
+            if (e.target && e.currentTarget && e.target !== e.currentTarget) return
+            e.preventDefault && e.preventDefault()
+            setOpen((v) => !v)
+          } },
           h('span', { className: 'dac-chev dac-caret' }, '▾'),
           h('span', { className: 'dac-h' }, title),
           sub ? h('span', { className: 'dac-collsub' }, sub) : null,
@@ -702,6 +744,13 @@ function AccountPickers({ accs }) {
           h('div', { style: { fontSize: 13, marginBottom: 12 } }, noAccount ? '到设置里添加一个只读 RAM 用户的 AccessKey，之后可以加多个账号随时切换。' : '填写一个只读 RAM 用户的 AccessKey 后即可显示阿里云余额与代金券。'),
           h('div', { className: 'dac-note' }, '需要的权限：AliyunBSSReadOnlyAccess（或 bss:QueryAccountBalance + bss:QueryCashCoupons）。'),
           h('div', { style: { marginTop: 14 } }, h('button', { className: 'dac-btn', onClick: onGoSettings }, '去设置里填写')))
+      }
+      if (!data) {
+        const reason = error || (errors[0] && (errors[0].message || errors[0].code)) || '未知错误'
+        return h('div', { className: 'dac-card' },
+          h('div', { className: 'dac-h' }, '读取失败'),
+          h('div', { style: { fontSize: 13 } }, String(reason)),
+          h('div', { style: { marginTop: 14 } }, h('button', { className: 'dac-btn', type: 'button', onClick: onRefresh }, '重试')))
       }
 
       const coupons = (data && data.coupons) || []
@@ -746,7 +795,7 @@ function AccountPickers({ accs }) {
               h('div', { className: 'dac-h' }, '预算'),
               budgetRow('今日', payload.spend && payload.spend.day, payload.budget.day, payload.budgetStatus.dayPct, payload.budgetStatus.dayOver),
               budgetRow('本月', payload.spend && payload.spend.month, payload.budget.month, payload.budgetStatus.monthPct, payload.budgetStatus.monthOver),
-              h('div', { className: 'dac-note' }, '按账单原价累计（30 分钟刷新）；只提醒，不拦截调用。预算在「设置 → 预算告警」里改。'))
+              h('div', { className: 'dac-note' }, (payload.spend && payload.spend.partial ? '部分日期的账单没有取到，以下花费可能偏小；' : '') + '按账单原价累计（30 分钟刷新）；只提醒，不拦截调用。预算在「设置 → 预算告警」里改。'))
             : null,
           h('div', { className: 'dac-card' },
             h('div', { className: 'dac-h' }, '账户'),
@@ -950,7 +999,9 @@ function AccountPickers({ accs }) {
       const [hYear, setHYear] = React.useState(String(new Date().getFullYear() + 1))
       const [hText, setHText] = React.useState('')
       const [hPrev, setHPrev] = React.useState(null)
-      const [hBusy, setHBusy] = React.useState(false)
+      /* 解析与保存各用各的 busy：解析时保存按钮不能误显示「保存中…」，两个请求也不能互相覆盖。 */
+      const [hParseBusy, setHParseBusy] = React.useState(false)
+      const [hSaveBusy, setHSaveBusy] = React.useState(false)
       /* 年度表视图：日历 / 只看放假日期；selected 年份默认当前年，导入保存后跳到那一年。 */
       const [holView, setHolView] = React.useState('calendar')
       const [holYearPicked, setHolYearPicked] = React.useState(null)
@@ -1040,7 +1091,8 @@ function AccountPickers({ accs }) {
         setHOn(true)
       }
       const parseHoliday = () => {
-        setHBusy(true)
+        setHParseBusy(true)
+        setMsg(null)
         const asked = String(hYear || '').trim()
         post({ action: 'holiday-parse', year: asked ? Number(asked) : null, text: hText })
           .then((out) => {
@@ -1049,12 +1101,14 @@ function AccountPickers({ accs }) {
             /* 年份栏回填为实际采用的年份（可能是从通知标题识别出来的）。 */
             if (out.year) setHYear(String(out.year))
             if (!out.count) setMsg({ ok: false, text: '没有解析到日期：' + ((out.warnings && out.warnings[0]) || '请检查格式') })
+            else setMsg(null)
           })
           .catch((err) => setMsg({ ok: false, text: String((err && err.message) || err) }))
-          .then(() => setHBusy(false))
+          .then(() => setHParseBusy(false))
       }
       const saveHoliday = () => {
-        setHBusy(true)
+        setHSaveBusy(true)
+        setMsg(null)
         const body = { action: 'holiday-import', text: hText }
         if (hPrev && hPrev.year && hPrev.days && hPrev.days.length) {
           /* 预览确认过的年份/日期优先，避免刚解析完年份栏状态还没刷新时提交旧值。 */
@@ -1077,7 +1131,7 @@ function AccountPickers({ accs }) {
             return loadAccounts(true)
           })
           .catch((err) => setMsg({ ok: false, text: String((err && err.message) || err) }))
-          .then(() => setHBusy(false))
+          .then(() => setHSaveBusy(false))
       }
       const removeHolidayYear = (year) => {
         post({ action: 'holiday-remove', year })
@@ -1453,13 +1507,14 @@ function AccountPickers({ accs }) {
                 footer: [
                   h('div', { key: 'n', className: 'dac-sub' }, hPrev ? ('已识别 ' + hPrev.count + ' 天' + (hPrev.year ? ' · ' + hPrev.year + ' 年' : '')) : '先粘贴通知再点「解析」'),
                   h('div', { key: 'sp', className: 'dac-spacer' }),
-                  h('button', { key: 'p', className: 'dac-btn', type: 'button', disabled: hBusy || !hText.trim(), onClick: parseHoliday }, '解析'),
-                  h('button', { key: 's', className: 'dac-btn', type: 'button', disabled: hBusy || !hText.trim(), onClick: saveHoliday }, hBusy ? '保存中…' : '保存'),
+                  h('button', { key: 'p', className: 'dac-btn', type: 'button', disabled: hParseBusy || hSaveBusy || !hText.trim(), onClick: parseHoliday }, hParseBusy ? '解析中…' : '解析'),
+                  h('button', { key: 's', className: 'dac-btn', type: 'button', disabled: hParseBusy || hSaveBusy || !hText.trim(), onClick: saveHoliday }, hSaveBusy ? '保存中…' : '保存'),
                 ] },
               h('div', null,
+                msg ? h('div', { className: 'dac-note ' + (msg.ok ? 'dac-ok' : 'dac-bad'), style: { marginBottom: '8px' } }, msg.text) : null,
                 h('div', { className: 'dac-field' },
                   h('label', { className: 'dac-label' }, '年份（可留空，默认从通知标题自动识别）'),
-                  h('input', { className: 'dac-input', value: hYear, inputMode: 'numeric', spellCheck: false, onChange: (e) => { setHYear(e.target.value); setHPrev(null) }, placeholder: '留空自动识别，例如 2026' }),
+                  h('input', { className: 'dac-input', value: hYear, inputMode: 'numeric', spellCheck: false, onChange: (e) => { setHYear(e.target.value); setHPrev(null); setMsg((m) => (m && !m.ok ? null : m)) }, placeholder: '留空自动识别，例如 2026' }),
                   h('div', { className: 'dac-note', style: { marginTop: 4, opacity: 0.75 } }, '直接粘贴通知原文即可：会识别「关于××××年部分节假日安排的通知」里的年份；若你填的年份与标题不一致，以通知标题为准并在这里回填。')),
                 h('div', { className: 'dac-field' },
                   h('label', { className: 'dac-label' }, '通知原文（直接粘贴「×月×日放假」相关段落即可）'),
@@ -1470,7 +1525,7 @@ function AccountPickers({ accs }) {
                     spellCheck: false,
                     placeholder: '例如：元旦：1月1日放假1天；春节：1月28日至2月4日放假调休，共8天……',
                     style: { resize: 'vertical', fontFamily: 'ui-monospace, Consolas, monospace' },
-                    onChange: (e) => { setHText(e.target.value); setHPrev(null) },
+                    onChange: (e) => { setHText(e.target.value); setHPrev(null); setMsg((m) => (m && !m.ok ? null : m)) },
                   })),
                 hPrev
                   ? h('div', { className: 'dac-field' },
@@ -1548,7 +1603,7 @@ function AccountPickers({ accs }) {
     const ACCOUNTS = [
       { key: 'all', label: '全部', pick: (it) => num(it.gross) },
         { key: 'coupon', label: '代金券抵扣', pick: (it) => num(it.coupon) },
-      { key: 'cash', label: '现金', pick: (it) => (num(it.cash) || num(it.payable)) },
+      { key: 'cash', label: '现金', pick: (it) => cashOf(it) },
       { key: 'prepaid', label: '储值卡', pick: (it) => num(it.prepaid) },
       { key: 'pkg', label: '资源包', pick: (it) => num(it.pkg) },
     ]
@@ -1589,7 +1644,8 @@ function AccountPickers({ accs }) {
       const unitTotals = new Map()
       for (const it of pool) {
         const cls = classify(it)
-        if (usageMode && cls.counts) {
+        /* 主导单位在金额口径下也要算：导出汇总的「用量」列只取主导单位，不混加千tokens与次。 */
+        if (cls.counts) {
           const u = it.usageUnit || '次'
           unitTotals.set(u, (unitTotals.get(u) || 0) + num(it.usage))
         }
@@ -1600,14 +1656,16 @@ function AccountPickers({ accs }) {
       unitLabel = unitLabel || '次'
 
       const rows = new Map()
-      for (const d of days) rows.set(d, { date: d, value: 0, gross: 0, coupon: 0, cash: 0, prepaid: 0, pkg: 0, usage: 0, products: new Map(), seg: { peak: segBucket(), offpeak: segBucket() } })
+      for (const d of days) rows.set(d, { date: d, value: 0, gross: 0, coupon: 0, cash: 0, prepaid: 0, pkg: 0, usage: 0, mainUsage: 0, products: new Map(), seg: { peak: segBucket(), offpeak: segBucket() } })
       const modelTotals = new Map()
       for (const it of pool) {
         const cls = classify(it)
         const value = usageMode ? num(it.usage) : cls.share
+        const u = it.usageUnit || '次'
         const mname = it.model || it.product || '其它'
         const mcur = modelTotals.get(mname) || { model: mname, value: 0, usage: 0, gross: 0, coupon: 0 }
-        if (cls.counts) {
+        /* 用量口径的模型排行同样只累计主导单位；其它单位的模型保留条目（可单独选中查看），但数值为 0。 */
+        if (cls.counts && (!usageMode || u === unitLabel)) {
           mcur.value += value
           mcur.usage += num(it.usage)
           mcur.gross += num(it.gross)
@@ -1628,13 +1686,15 @@ function AccountPickers({ accs }) {
         }
         if (!cls.counts) continue
         /* 用量模式只累计主导单位，不同量纲不可相加。 */
-        if (usageMode && (it.usageUnit || '次') !== unitLabel) continue
+        if (usageMode && u !== unitLabel) continue
         row.gross += num(it.gross)
         row.coupon += num(it.coupon)
-        row.cash += num(it.cash)
+        row.cash += cashOf(it)
         row.prepaid += num(it.prepaid)
         row.pkg += num(it.pkg)
         row.usage += num(it.usage)
+        /* 导出用的「用量」列永远只取主导单位，金额口径下也不把千tokens和次混在一列。 */
+        if (u === unitLabel) row.mainUsage += num(it.usage)
         row.value += value
         const pname = it.product || '其它'
         row.products.set(pname, (row.products.get(pname) || 0) + value)
@@ -1743,29 +1803,91 @@ function AccountPickers({ accs }) {
           : null)
     }
 
-    /** 自绘下拉（原生 select 的弹层会带黑边，这里完全自己画）。 */
+    let selectUid = 0
+    /**
+     * 自绘下拉（原生 select 的弹层会带黑边，这里完全自己画）。
+     * 键盘可操作：焦点留在触发按钮上，上下键移动高亮，Enter/空格选中，Esc 关闭；
+     * 选项 tabIndex=-1 且鼠标按下不抢焦点，避免弹层在键盘/鼠标切换时被 blur 提前关掉。
+     */
     function Select({ value, options, onChange, title }) {
       const [open, setOpen] = React.useState(false)
-      const cur = options.find((o) => o[0] === value)
+      const [active, setActive] = React.useState(-1)
+      const idRef = React.useRef(null)
+      if (!idRef.current) idRef.current = 'dac-sel-' + (++selectUid)
+      const listId = idRef.current + '-list'
+      const curIndex = options.findIndex((o) => o[0] === value)
+      const cur = curIndex >= 0 ? options[curIndex] : null
+      const openAt = (idx) => {
+        setActive(options.length ? Math.max(0, Math.min(options.length - 1, idx)) : -1)
+        setOpen(true)
+      }
+      const choose = (k) => { setOpen(false); onChange(k) }
+      const onKeyDown = (e) => {
+        const key = e && e.key
+        if (!key) return
+        if (key === 'ArrowDown' || key === 'ArrowUp') {
+          e.preventDefault && e.preventDefault()
+          if (!options.length) return
+          if (!open) { openAt(curIndex >= 0 ? curIndex : (key === 'ArrowDown' ? 0 : options.length - 1)); return }
+          const step = key === 'ArrowDown' ? 1 : -1
+          const start = active >= 0 && active < options.length ? active : (curIndex >= 0 ? curIndex : (step > 0 ? -1 : 0))
+          setActive((start + step + options.length) % options.length)
+          return
+        }
+        if (key === 'Home' || key === 'End') {
+          if (!open || !options.length) return
+          e.preventDefault && e.preventDefault()
+          setActive(key === 'Home' ? 0 : options.length - 1)
+          return
+        }
+        if (key === 'Enter' || key === ' ') {
+          e.preventDefault && e.preventDefault()
+          if (!open) { openAt(curIndex >= 0 ? curIndex : 0); return }
+          if (active >= 0 && options[active]) choose(options[active][0])
+          return
+        }
+        if (key === 'Escape') {
+          if (!open) return
+          e.preventDefault && e.preventDefault()
+          setOpen(false)
+          return
+        }
+        if (key === 'Tab' && open) setOpen(false)
+      }
       return h('div', { className: 'dac-selwrap' },
         h('button', {
           type: 'button',
           className: 'dac-selbtn',
           'data-open': open ? '1' : '0',
           title: title || (cur && cur[1]) || '',
-          onClick: () => setOpen(!open),
+          role: 'combobox',
+          'aria-haspopup': 'listbox',
+          'aria-expanded': open ? 'true' : 'false',
+          'aria-controls': open ? listId : undefined,
+          'aria-activedescendant': open && active >= 0 ? listId + '-opt-' + active : undefined,
+          onClick: () => {
+            if (open) { setOpen(false); return }
+            openAt(curIndex >= 0 ? curIndex : 0)
+          },
+          onKeyDown,
           onBlur: () => setTimeout(() => setOpen(false), 140),
         },
           h('span', { className: 'dac-selcur' }, (cur && cur[1]) || ''),
           h('span', { className: 'dac-selarrow' }, '\u25BE')),
         open
-          ? h('div', { className: 'dac-selpop' }, options.map(([k, label]) => h('button', {
+          ? h('div', { className: 'dac-selpop', id: listId, role: 'listbox' }, options.map(([k, label], i) => h('button', {
               key: k,
+              id: listId + '-opt-' + i,
               type: 'button',
+              role: 'option',
+              tabIndex: -1,
+              'aria-selected': k === value ? 'true' : 'false',
               className: 'dac-selopt',
               'data-on': k === value ? '1' : '0',
+              'data-active': i === active ? '1' : '0',
               title: label,
-              onMouseDown: (ev) => { ev.preventDefault(); onChange(k); setOpen(false) },
+              onMouseEnter: () => setActive(i),
+              onMouseDown: (ev) => { ev.preventDefault(); choose(k) },
             },
               h('span', { className: 'dac-selcur' }, label),
               k === value ? h('span', { className: 'dac-check' }, '\u2713') : null)))
@@ -1784,6 +1906,7 @@ function AccountPickers({ accs }) {
       const [metric, setMetric] = React.useState('money')
       const [modelKey, setModelKey] = React.useState('all')
       const [data, setData] = React.useState(null)
+      const [dataKey, setDataKey] = React.useState('')
       const [loading, setLoading] = React.useState(false)
       const [error, setError] = React.useState(null)
       const seq = React.useRef(0)
@@ -1791,9 +1914,13 @@ function AccountPickers({ accs }) {
       const [efmt, setEfmt] = React.useState(ui.exportFmt || 'xlsx')
       const pickFmt = (v) => { ui.exportFmt = v; setEfmt(v) }
 
+      /* 当前筛选对应的请求标识；响应回来时连同数据一起记下，切筛选后旧数据因 key 不匹配而不再渲染。 */
+      const queryKeyFor = (n) => (n === -1 ? 'range:' + from + ':' + to : 'days:' + n) + '|' + (ui.accountId || '')
+
       const loadFlows = (n, force) => {
         const mine = seq.current + 1
         seq.current = mine
+        const key = queryKeyFor(n)
         setLoading(true)
         setError(null)
         const qs = []
@@ -1806,6 +1933,7 @@ function AccountPickers({ accs }) {
           .then((out) => {
             if (mine !== seq.current) return
             setData(out)
+            setDataKey(key)
             if (out && out.errors && out.errors.length && !(out.items && out.items.length)) setError(out.errors[0].message || '读取失败')
           })
           .catch((err) => { if (mine === seq.current) setError(String((err && err.message) || err)) })
@@ -1813,7 +1941,13 @@ function AccountPickers({ accs }) {
       }
 
       React.useEffect(() => {
-        if (days === -1 && !(from && to)) return
+        if (days === -1 && !(from && to)) {
+          /* 自定义区间还没填全：不请求，并作废在途请求，避免旧响应落到新筛选上。 */
+          seq.current += 1
+          setLoading(false)
+          setError(null)
+          return
+        }
         loadFlows(days, false)
       }, [days, from, to, ui.accountId])
 
@@ -1825,10 +1959,11 @@ function AccountPickers({ accs }) {
       }
 
       const money = metric === 'money'
-      const aggAll = aggregateFlows(data, account, metric, 'all')
+      const viewData = data && dataKey === queryKeyFor(days) ? data : null
+      const aggAll = aggregateFlows(viewData, account, metric, 'all')
       const knownModels = aggAll.models.map((m) => m.model)
       const pickedModel = modelKey !== 'all' && knownModels.indexOf(modelKey) < 0 ? 'all' : modelKey
-      const agg = pickedModel === 'all' ? aggAll : aggregateFlows(data, account, metric, pickedModel)
+      const agg = pickedModel === 'all' ? aggAll : aggregateFlows(viewData, account, metric, pickedModel)
       const fmtVal = (v) => (money ? fmt(v) : (Math.round(v * 10) / 10).toLocaleString('zh-CN') + ' ' + agg.unitLabel)
       const accLabel = (ACCOUNTS.find((a) => a.key === account) || ACCOUNTS[0]).label
       const scopeLabel = accLabel + (pickedModel === 'all' ? '' : ' · ' + pickedModel)
@@ -1858,24 +1993,41 @@ function AccountPickers({ accs }) {
         else saveBlob(baseName + '.csv', '\ufeff' + sheets[0].rows.map((r) => r.map(cell).join(',')).join('\r\n'), 'text/csv;charset=utf-8')
       }
 
-      /* 汇总导出：当前筛选条件下的按天汇总（金额 + 用量都带，方便自己再算）。 */
+      /* 汇总导出：列名、金额列与数值都跟随当前口径；用量列只取主导单位，不把千tokens和次混加。 */
       const exportSummary = () => {
-        const head = ['日期', '金额', '用量', '原价', '代金券', '现金', '储值卡', '资源包']
-        const rows = [head]
-        for (const r of agg.list) {
-          rows.push([r.date, Number(r.value.toFixed(2)), Math.round(r.usage * 10) / 10, Number(r.gross.toFixed(2)), Number(r.coupon.toFixed(2)), Number(r.cash.toFixed(2)), Number(r.prepaid.toFixed(2)), Number(r.pkg.toFixed(2))])
-        }
+        const usageHead = '用量（' + agg.unitLabel + '）'
         const sumBy = (k) => agg.list.reduce((s, r) => s + num(r[k]), 0)
-        rows.push(['合计', Number(agg.total.toFixed(2)), '', Number(sumBy('gross').toFixed(2)), Number(sumBy('coupon').toFixed(2)), Number(sumBy('cash').toFixed(2)), Number(sumBy('prepaid').toFixed(2)), Number(sumBy('pkg').toFixed(2))])
+        const round2 = (v) => Number(num(v).toFixed(2))
+        const roundUsage = (v) => Math.round(num(v) * 10) / 10
+        let rows
+        let moneyCols
+        let widths
+        if (money) {
+          rows = [['日期', '金额（元）', usageHead, '原价', '代金券', '现金', '储值卡', '资源包']]
+          for (const r of agg.list) {
+            rows.push([r.date, round2(r.value), roundUsage(r.mainUsage), round2(r.gross), round2(r.coupon), round2(r.cash), round2(r.prepaid), round2(r.pkg)])
+          }
+          rows.push(['合计', round2(agg.total), '', round2(sumBy('gross')), round2(sumBy('coupon')), round2(sumBy('cash')), round2(sumBy('prepaid')), round2(sumBy('pkg'))])
+          moneyCols = [1, 3, 4, 5, 6, 7]
+          widths = [12, 14, 16, 14, 14, 14, 14, 14]
+        } else {
+          rows = [['日期', usageHead, '原价', '代金券', '现金', '储值卡', '资源包']]
+          for (const r of agg.list) {
+            rows.push([r.date, roundUsage(r.value), round2(r.gross), round2(r.coupon), round2(r.cash), round2(r.prepaid), round2(r.pkg)])
+          }
+          rows.push(['合计', roundUsage(agg.total), round2(sumBy('gross')), round2(sumBy('coupon')), round2(sumBy('cash')), round2(sumBy('prepaid')), round2(sumBy('pkg'))])
+          moneyCols = [2, 3, 4, 5, 6]
+          widths = [12, 16, 14, 14, 14, 14, 14]
+        }
         saveGrid('aliyun-bill-summary-' + rangeTag + '-' + safeTag(account) + '-' + safeTag(pickedModel),
-          [{ name: '按天汇总', rows, widths: [12, 14, 14, 14, 14, 14, 14, 14], moneyCols: [1, 3, 4, 5, 6, 7] }])
+          [{ name: '按天汇总', rows, widths, moneyCols }])
       }
 
       /* 明细导出：逐条账单行（与阿里云控制台「账单明细」同一粒度：产品/计费项/实例/天）。 */
       const exportItems = () => {
         const pick = (ACCOUNTS.find((a) => a.key === account) || {}).pick
         const head = ['账单日期', '产品', '计费项', '实例ID', '规格/模型', 'Token类型', '地域', '原价', '代金券抵扣', '现金', '储值卡', '资源包', '应付金额', '用量', '用量单位', '账期']
-        const list = (data.items || [])
+        const list = ((viewData && viewData.items) || [])
           .filter((it) => pickedModel === 'all' || String(it.model) === pickedModel)
           .filter((it) => account === 'all' || !pick || pick(it) > 0)
           .slice()
@@ -1884,7 +2036,7 @@ function AccountPickers({ accs }) {
         for (const it of list) {
           rows.push([
             it.date, it.product || '', it.item || '', it.instance || '', it.spec || it.model || '', it.tokenType || '', it.region || '',
-            Number(Number(it.gross).toFixed(4)), Number(Number(it.coupon).toFixed(4)), Number(Number(it.cash).toFixed(4)),
+            Number(Number(it.gross).toFixed(4)), Number(Number(it.coupon).toFixed(4)), Number(cashOf(it).toFixed(4)),
             Number(Number(it.prepaid).toFixed(4)), Number(Number(it.pkg).toFixed(4)), Number(Number(it.payable).toFixed(4)),
             it.usage, it.usageUnit, it.cycle,
           ])
@@ -1895,10 +2047,11 @@ function AccountPickers({ accs }) {
 
       /* 券清单导出：券是账号级数据，直接从当前 overview 载荷取，不依赖流水接口。 */
       const exportCouponsHere = () => {
-        const p = (st && st.payload) || {}
-        const list = p.coupons || []
+        /* overview 的数据在 payload.data 里（与明细页同一个 pickData），不是 payload 顶层。 */
+        const d = pickData(st && st.payload) || {}
+        const list = d.coupons || []
         if (!list.length) { setError('还没有代金券数据，先点「刷新」拉一次'); return }
-        const sheet = couponSheet(list, p.couponExclude)
+        const sheet = couponSheet(list, d.couponExclude)
         if (efmt === 'xlsx') {
           downloadFile(couponFileName(), buildXlsx([sheet]),
             'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
@@ -1936,7 +2089,7 @@ function AccountPickers({ accs }) {
           h('button', { className: 'dac-chip', 'data-on': efmt === 'csv' ? '1' : '0', onClick: () => pickFmt('csv'), title: '导出为 CSV' }, 'CSV'),
           h('button', { className: 'dac-chip', 'data-on': efmt === 'xlsx' ? '1' : '0', onClick: () => pickFmt('xlsx'), title: '导出为 Excel（千分位 + 冻结表头）' }, 'XLSX'),
           h('button', { className: 'dac-btn', disabled: !agg.list.length, onClick: exportSummary, title: '按天汇总（金额 + 用量）' }, '导出汇总'),
-          h('button', { className: 'dac-btn', disabled: !(data && data.items && data.items.length), onClick: exportItems, title: '逐条账单行（产品/计费项/实例/天）' }, '导出明细'),
+          h('button', { className: 'dac-btn', disabled: !(viewData && viewData.items && viewData.items.length), onClick: exportItems, title: '逐条账单行（产品/计费项/实例/天）' }, '导出明细'),
           h('button', { className: 'dac-btn', onClick: exportCouponsHere, title: '代金券清单：面值/余额/已用/到期时间' }, '导出券清单'),
           h('div', { className: 'dac-spacer' }),
           h('button', { className: 'dac-btn', disabled: loading, onClick: () => loadFlows(days, true) }, loading ? '读取中…' : '刷新')),
@@ -1946,7 +2099,10 @@ function AccountPickers({ accs }) {
           agg.total === 0 && !loading
             ? h('div', { className: 'dac-note' }, '这个组合这段时间没有发生扣款 / 没有用量，换个账户或模型看看。')
             : null,
-          loading && !data ? h('div', { className: 'dac-note' }, '正在按天拉取账单（首次约 1-2 秒）…') : null,
+          loading && !viewData ? h('div', { className: 'dac-note' }, '正在按天拉取账单（首次约 1-2 秒）…') : null,
+          !money && agg.list.length > 0
+            ? h('div', { className: 'dac-note' }, '用量口径按主导单位「' + agg.unitLabel + '」统计，其它单位的行不计入；在「模型」里单独选中某个模型，可查看该模型自己的主导单位。')
+            : null,
           error ? h('div', { className: 'dac-note dac-bad' }, error) : null,
           h('div', { className: 'dac-note' }, '免费额度不体现在账单里，可在 ',
             h('a', {
@@ -1957,7 +2113,7 @@ function AccountPickers({ accs }) {
             }, '百炼控制台 → 模型服务 → 免费额度'),
             ' 查看。')),
         (function peakCard() {
-          const sp = splitPeriods(data, account, metric, pickedModel)
+          const sp = splitPeriods(viewData, account, metric, pickedModel)
           const rowsAll = sp.peak.rows + sp.offpeak.rows + sp.unknown.rows
           if (!rowsAll) return null
           const tot = sp.peak.value + sp.offpeak.value
@@ -1970,7 +2126,7 @@ function AccountPickers({ accs }) {
               amount(b),
               h('span', { style: { opacity: 0.65, marginLeft: 6 } }, '· ' + usage(b)),
               h('span', { style: { opacity: 0.5, marginLeft: 6, color: tone || undefined } }, pct(b) + '%')))
-          const sch = data.schedule || (accs && accs.schedule) || null
+          const sch = (viewData && viewData.schedule) || (accs && accs.schedule) || null
           return h('div', { className: 'dac-card' },
             h('div', { className: 'dac-h' }, '峰 / 谷分段'),
             line('忙时·原价（_peak）', sp.peak),
@@ -1983,7 +2139,7 @@ function AccountPickers({ accs }) {
         })(),
         h('div', { className: 'dac-card' },
           h('div', { className: 'dac-h' }, '每日' + (money ? '金额（元）' : '用量（' + agg.unitLabel + '）')),
-          (loading && data && data.days && data.days.length !== days) || agg.list.length === 0
+          (loading && !viewData) || agg.list.length === 0
             ? h('div', { className: 'dac-empty' }, loading ? '读取中…' : '这段时间没有账单数据')
             : h(BarChart, { points: agg.list, money, unitLabel: agg.unitLabel })),
         agg.products.length > 0
@@ -2462,7 +2618,8 @@ function AccountPickers({ accs }) {
         h('div', { className: 'dac-sub' },
           fmtInt((totals && totals.calls) || 0) + ' 次 · ' + fmtTokens((totals && totals.totalTokens) || 0) + ' · 估算 ' + fmtCost((totals && totals.estimatedCost) || 0)),
         extra || null)
-      return h(Collapse, { id: 'usage-merge', title: '多机用量合并', sub: items.length ? ('已接入 ' + items.length + ' 台其它电脑' + (info.on === false ? ' · 当前未合并' : '')) : '把其它电脑的用量也加进来', defaultOpen: false },
+      const mergeApplied = info.applied !== false
+      return h(Collapse, { id: 'usage-merge', title: '多机用量合并', sub: items.length ? ((mergeApplied ? '已接入 ' : '已导入 ') + items.length + ' 台其它电脑' + (info.on === false ? ' · 当前未合并' : (!mergeApplied ? ' · 当前口径不合并' : ''))) : '把其它电脑的用量也加进来', defaultOpen: false },
         h('div', { className: 'dac-sub', style: { marginBottom: '8px', lineHeight: 1.6 } },
           '两台电脑用同一个账号时：余额、代金券、流水、明细和账单金额都来自阿里云账号，本来就一致；只有这里的「用量 / token / 会话」是本机统计。想在一台机器上看到两台合计的 token 用量，就导出另一台的快照、拿到这台导入。合并只加 token、调用次数和估算金额，不影响账单。'),
         h('div', { className: 'dac-row', style: { gap: '8px', flexWrap: 'wrap' } },
@@ -2474,6 +2631,7 @@ function AccountPickers({ accs }) {
             h('input', { type: 'checkbox', checked: info.on !== false, disabled: busy, onChange: toggle }),
             '合并显示')),
         msg ? h('div', { className: 'dac-sub', style: { margin: '6px 0' } }, msg) : null,
+        (!mergeApplied && info.note) ? h('div', { className: 'dac-note', style: { margin: '6px 0' } }, info.note) : null,
         h('div', { style: { marginTop: '6px' } },
           row('本机 · ' + (data.machine || '这台电脑'), local.totals, '本机会话统计', null),
           items.map((it) => row(it.machine + ' · 导入', it.totals,
@@ -2884,7 +3042,9 @@ function AccountPickers({ accs }) {
       const mergeNote = (data.merge && data.merge.applied)
         ? h('div', { className: 'dac-note', 'data-tone': 'info' },
           '已合并 ' + data.merge.items.length + ' 台其它电脑的用量（' + data.merge.items.map((it) => it.machine).join('、') + '）；上方调用次数、总 tokens、估算花费为各机之和，会话列表仍是本机。')
-        : null
+        : (data.merge && data.merge.items && data.merge.items.length && data.merge.note
+          ? h('div', { className: 'dac-note', 'data-tone': 'info' }, data.merge.note)
+          : null)
       const heatStartToday = () => {
         fetch(SETTINGS_URL, {
           method: 'POST',
@@ -3206,6 +3366,6 @@ function AccountPickers({ accs }) {
       }, 'dsh-aliyun-credit: slots')
     }
 
-    return { inject: ['slots', 'layout'], apply, __test: { aggregateFlows, BarChart, FlowsView, DetailView, SettingsView, UsageView, PricingCard, MergeCard, TokenTrend, Heatmap, heatLevel, PanelPage, ModelsDevImportModal, holidayCalendarMonths, holidayOnlyGroups, fmtInt, fmtTokens, fmtCost, fmtPct, ACCOUNTS, sortedAccountGroups, accStore, ui, loadAccounts } }
+    return { inject: ['slots', 'layout'], apply, __test: { aggregateFlows, splitPeriods, store, load, setAccount, BarChart, FlowsView, DetailView, SettingsView, UsageView, PricingCard, MergeCard, TokenTrend, Heatmap, heatLevel, PanelPage, ModelsDevImportModal, holidayCalendarMonths, holidayOnlyGroups, fmtInt, fmtTokens, fmtCost, fmtPct, ACCOUNTS, sortedAccountGroups, accStore, ui, loadAccounts } }
   },
 })

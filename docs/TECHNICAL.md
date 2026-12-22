@@ -212,13 +212,15 @@
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/dsh-aliyun-credit/overview.json?refresh=1&account=<id>` | 余额 + 代金券 + 本月 / 今日花费 + 预算状态 |
+| GET | `/dsh-aliyun-credit/overview.json?refresh=1&account=<id>` | 余额 + 代金券 + 本月 / 今日花费 + 预算状态。代金券后续页失败或翻满 20 页仍有剩余时，已取数据照常返回，同时在 `errors` / `partialError` 里给出 `scope:"coupons"` 告警；花费有日期拉取失败时 `spend.partial:true` 且不写缓存，`budgetStatus.partial:true` 表示「当前可见数据未超预算」不是确定结论 |
 | GET / POST | `/dsh-aliyun-credit/settings.json` | GET：账号清单、`prefs`、券分类、节假日年度表概况与 `schedule`；POST：`action` 为 `add` / `update` / `remove` / `activate` / `test` / `prefs` / `provider-map` / `usage-import` / `usage-import-remove` / `holiday-parse`（只解析预览）/ `holiday-import`（按年写入）/ `holiday-remove`（删除某年外部表）/ `save-legacy` |
 | GET | `/dsh-aliyun-credit/flows.json?days=7\|30\|90&from=YYYY-MM-DD&to=YYYY-MM-DD&refresh=1&account=<id>` | 按天流水与用量（`days` 与 `from`+`to` 二选一，单次最多 92 天） |
-| GET | `/dsh-aliyun-credit/usage.json?days=7\|30\|90\|all&cloud=aliyun\|all&refresh=1&full=1` | 本机会话 token / 缓存统计、每日 / 模型 / 会话预估成本。`cloud` 默认 `aliyun`，被筛掉的来源与未识别 provider 在 `provider` 字段返回；`refresh=1` 强制重扫；`full=1` 放开统计起点、来源排除、渠道筛选与每日快照，返回全历史 `rawTotals` 与 `scopeMode:"all-history"`（客户端默认口径即 `days=all&cloud=all&full=1`） |
+| GET | `/dsh-aliyun-credit/usage.json?days=7\|30\|90\|all&cloud=aliyun\|all&refresh=1&full=1&snapshot=1` | 本机会话 token / 缓存统计、每日 / 模型 / 会话预估成本。`cloud` 默认 `aliyun`，被筛掉的来源与未识别 provider 在 `provider` 字段返回；`refresh=1` 强制重扫；`full=1` 放开统计起点、来源排除、渠道筛选与每日快照，返回全历史 `rawTotals` 与 `scopeMode:"all-history"`（客户端默认口径即 `days=all&cloud=all&full=1`）。每日快照只回填 `[统计起点, 今天]` 与本次请求范围的交集，被快照覆盖的日期清空旧分项并标 `fromSnapshot:true` / `breakdownUnavailable:true`。多机导入快照仅含全历史数据：只有 `days=all`、`cloud=all` 且非 `full=1` 时才与本机相加，否则 `merge.applied:false` 并在 `merge.reason` / `merge.note` 说明原因；`snapshot=1` 导出本机快照时固定使用全历史 + 全部云口径，忽略请求中的 `days` / `cloud` |
 | GET / POST | `/dsh-aliyun-credit/pricing.json` | GET：读取价目表与默认参考价；POST：`{ models: [...] }` 校验并保存，返回新价目表 |
 | GET | `/dsh-aliyun-credit/models-dev.json?force=1` | 供导入弹窗读取规范化后的 models.dev 美元价目；默认 12 小时缓存，`force=1` 强制刷新，失败且有过期缓存时返回 `stale:true` 与提示 |
 | GET | `/dsh-aliyun-credit/client.js` | 客户端 bundle（由宿主注入） |
+
+所有插件路由统一经过同源入口防护：写方法（POST / PUT / PATCH / DELETE）的 `Content-Type` 必须是 `application/json`（允许 `; charset=...`），否则返回 `415`；带 `Origin` 或 `Referer` 时其 host 必须与请求 `Host` 一致，否则返回 `403`；`Sec-Fetch-Site: cross-site` 一律返回 `403`（GET 同样拦截）。三类头都没有的非浏览器请求（curl / 离线单测）放行。
 
 ## 开发与测试
 
@@ -246,7 +248,7 @@ dsh-aliyun-credit/
 └─ tests/                # 纯逻辑测试与无头 UI 测试
 ```
 
-- 测试命令：`node tests/usage-pricing.test.mjs`、`node tests/test-ui-v150.mjs`、`node tests/test-usage-route.mjs`、`node tests/test-ui-models-import.mjs`、`node tests/test-ui-settings.mjs`、`node tests/test-holidays.test.mjs`、`node tests/test-models-dev.mjs`、`node tests/test-merge-usage.test.mjs`。覆盖 usage 规范化、fork 去重、忙闲时计价、缓存命中率、未定价、来源归属与筛选、按供应商校验 / 读写 / 匹配、全历史与安装后口径对账、每日合计表尾行、热力图、models.dev 导入、节假日解析、多机合并与设置页流程。
+- 测试命令：`node tests/usage-pricing.test.mjs`、`node tests/test-ui-v150.mjs`、`node tests/test-usage-route.mjs`、`node tests/test-backend-hardening.mjs`、`node tests/test-ui-models-import.mjs`、`node tests/test-ui-settings.mjs`、`node tests/test-holidays.test.mjs`、`node tests/test-models-dev.mjs`、`node tests/test-merge-usage.test.mjs`。覆盖 usage 规范化、fork 去重、忙闲时计价、缓存命中率、未定价、来源归属与筛选、按供应商校验 / 读写 / 匹配、全历史与安装后口径对账、每日合计表尾行、热力图、models.dev 导入、节假日解析、多机合并、设置页流程，以及后端加固（代金券部分失败 / 截断告警、预算花费不完整不缓存、账单截断与空结果退避、非法日期与超大区间、快照回填范围与合并口径、同源 / Content-Type 入口防护）。当前共 315 项离线测试：`usage-pricing` / `merge-usage` / `holidays` 合计 18 项（`node --test`），`test-usage-route` 83 项，`test-backend-hardening` 85 项，`test-models-dev` 13 项，`test-ui-models-import` 17 项，`test-ui-settings` 58 项，`test-ui-v150` 41 项。
 - 修改源码后重新加载插件生效；纯客户端改动刷新页面即可。宿主重复加载时会释放自己的旧路由，失败记入插件日志。
 - 提交前运行 `npm run scan`（`tools/precommit-scan.mjs`）：会检查 JSON 可解析、所有文本文件无 UTF-8 BOM，以及其它提交规范。
 - 版本发布固定流程：`npm run bump -- patch|minor|major|x.y.z` → 在本文「版本记录」补一行 → `npm run scan` → `git commit`。`npm run bump -- --check` 只校验 `package.json` 与 README 顶部版本一致、无 BOM。不要手工用 PowerShell 写回版本号。
@@ -270,7 +272,7 @@ dsh-aliyun-credit/
 | 「用量」里的估算花费和阿里云账单对不上 | 估算按本机会话 usage × 本地价目表计算，不是官方出账；先核对价目表（默认价目含占位值），再看阿里云账单本身。账单可能还含其它客户端 / 任务。 |
 | 模型显示「未定价」 | 该模型 ID 不在价目表里（或价目表为空 / 供应商不匹配）；点「编辑价目表」添加或修正对应模型与单价并保存。 |
 | 会话列表没有刚发生的调用 | 服务端用量缓存 30 秒；点标题栏 `↻` 或会话卡「重新扫描」强制刷新。 |
-| 多机合并后数字没变 | 合并只影响汇总卡、每日趋势与模型表；确认「合并显示」已开启、导入的是本插件的快照文件。 |
+| 多机合并后数字没变 | 合并只影响汇总卡、每日趋势与模型表，且只在「安装后统计」模式下、选择「全部时间 + 全部云」时生效；默认的「与 DSH 内置对齐（全历史）」核对模式、最近 N 天、仅阿里云或关闭合并时卡片会显示未合并原因。导入的须是本插件导出的全历史快照（带局部 `days` 范围的快照会被忽略）。 |
 
 排错先看日志：`$DSH_HOME/.dsh-aliyun-credit.log`。常见事件名：`overview-start` / `overview-fail` / `settings-post` / `account-add` / `flows-fail` / `usage-import`。
 
@@ -278,6 +280,7 @@ dsh-aliyun-credit/
 
 | 版本 | 主要变化 |
 | --- | --- |
+| v1.17.0 | 安全与口径加固：插件路由统一同源 / `Content-Type` 入口防护；代金券后续页失败或截断、预算花费不完整、账单截断或未出账空结果不再静默或误标最终；非法统计起点 / 日期区间安全回退；每日快照只回填本次请求范围并清掉被覆盖日的旧分项；多机快照只在「安装后统计 + 全部时间 + 全部云」合并并说明原因，导出固定全量全云口径。客户端补齐空数据兜底、部分失败提示、键盘可访问下拉与折叠、切账号 / 刷新竞态、节假日弹窗提示与流水导出重写（导出与页面同口径、缺明细时回退账单现金额）。 |
 | v1.16.0 | 移除界面华为文案与后端华为云归属、快照口径：只内置阿里云归属，其它来源统一列为未识别；要剔除其它来源时在设置页「排除的来源」里手动填写关键字（`prefs.excludeProviders`）。 |
 | v1.15.0 | 用量默认对齐 DSH 内置（全历史 / 全部来源 / 全部时间），口径说明列出被筛掉的调用与 tokens；每日明细新增独立「合计」表尾行。 |
 | v1.14.0 | 修复节假日保存后不回显；价目表按「供应商 + 模型」区分并修正导入时阿里云闲时折扣。 |

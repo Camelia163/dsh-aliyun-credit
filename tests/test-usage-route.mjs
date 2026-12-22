@@ -13,6 +13,8 @@ process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dac-usage-'))
 delete process.env.ALIYUN_BILLING_AK
 delete process.env.ALIYUN_BILLING_SK
 const HOME = process.env.DSH_HOME
+/* 离线保护：本测试不访问任何真实阿里云接口，外部请求一律直接失败。 */
+globalThis.fetch = async () => { throw new Error('offline test: network disabled') }
 
 const results = []
 function check(name, ok, extra) {
@@ -88,7 +90,7 @@ const ctx = {
 const mod = await import('../index.js')
 const cleanup = mod.apply({ inject: (names, fn) => { fn(ctx); return { dispose() {} } }, get: ctx.get }, {})
 
-function call(path, { method = 'GET', body = null } = {}) {
+function call(path, { method = 'GET', body = null, headers = {} } = {}) {
   const handler = routes.get(path.split('?')[0])
   if (!handler) throw new Error('route not registered: ' + path)
   return new Promise((resolve, reject) => {
@@ -96,6 +98,12 @@ function call(path, { method = 'GET', body = null } = {}) {
     const req = {
       method,
       url: path,
+      headers: {
+        host: '127.0.0.1:56688',
+        origin: 'http://127.0.0.1:56688',
+        'content-type': 'application/json',
+        ...headers,
+      },
       on(ev, fn) {
         if (ev === 'data' && body !== null) { const b = Buffer.from(JSON.stringify(body)); setTimeout(() => fn(b), 0) }
         else if (ev === 'end') setTimeout(fn, 1)
@@ -236,7 +244,7 @@ const uHw2 = await json('/dsh-aliyun-credit/usage.json?days=30&cloud=all&refresh
 check('清空排除列表后 huawei 调用恢复计入', uHw2.totals.calls === 2 && uHw2.totals.totalTokens === 1130000, JSON.stringify(uHw2.totals))
 await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'prefs', excludeProviders: ['workbuddy'] } })
 
-console.log('[6] 多机用量合并：导出快照 → 导入 → 合并 → 移除')
+console.log('[6] 多机用量合并：导出快照 → 导入 → 仅 days=all & cloud=all 合并 → 移除')
 await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'prefs', excludeProviders: [] } })
 sessions = [
   mkSession('s8', '本机会话', [{ time: t19, provider: 'aliyun', model: 'deepseek-v4.1-flash-1214', input: 100000, cacheRead: 0, output: 10000 }]),
@@ -257,22 +265,44 @@ const imp = await call('/dsh-aliyun-credit/settings.json', { method: 'POST', bod
 const impB = JSON.parse(imp.body)
 check('导入快照成功并回报机器名', impB.ok === true && impB.imported && impB.imported.machine === 'OTHER-PC', JSON.stringify(impB).slice(0, 200))
 const u6b = await json('/dsh-aliyun-credit/usage.json?days=30&cloud=all')
-check('合并后调用次数相加', u6b.totals.calls === baseCalls + 3, u6b.totals.calls + ' vs ' + baseCalls)
-check('合并后 tokens 相加', u6b.totals.totalTokens === baseTokens + 5000, u6b.totals.totalTokens + ' vs ' + baseTokens)
-check('合并后 merge.applied=true 且列出 OTHER-PC', u6b.merge && u6b.merge.applied === true && u6b.merge.items.some((i) => i.machine === 'OTHER-PC'), JSON.stringify(u6b.merge))
-check('合并后本机 local 数值仍是本机', u6b.local && u6b.local.totals.totalTokens === baseTokens, JSON.stringify(u6b.local && u6b.local.totals))
-check('合并后 sessions 只有本机会话', u6b.sessions.length === 1 && u6b.sessions[0].id === 's8', JSON.stringify(u6b.sessions.map((s) => s.id)))
+check('days=30&cloud=all 不合并：调用次数仍为本机', u6b.totals.calls === baseCalls, u6b.totals.calls + ' vs ' + baseCalls)
+check('days=30&cloud=all 不合并：tokens 仍为本机', u6b.totals.totalTokens === baseTokens, u6b.totals.totalTokens + ' vs ' + baseTokens)
+check('days=30 时 merge.applied=false 且 reason=days，items 仍列出 OTHER-PC', u6b.merge && u6b.merge.applied === false && u6b.merge.reason === 'days' && u6b.merge.items.some((i) => i.machine === 'OTHER-PC'), JSON.stringify(u6b.merge))
+const u6s7 = await json('/dsh-aliyun-credit/usage.json?days=7&cloud=all')
+check('days=7&cloud=all 不合并', u6s7.totals.calls === baseCalls && u6s7.totals.totalTokens === baseTokens && u6s7.merge && u6s7.merge.applied === false && u6s7.merge.reason === 'days', JSON.stringify({ t: u6s7.totals, m: u6s7.merge && u6s7.merge.reason }))
+const u6ali = await json('/dsh-aliyun-credit/usage.json?days=all&cloud=aliyun')
+check('days=all&cloud=aliyun 不合并（快照未按云拆分）', u6ali.totals.calls === baseCalls && u6ali.totals.totalTokens === baseTokens && u6ali.merge && u6ali.merge.applied === false && u6ali.merge.reason === 'cloud', JSON.stringify({ t: u6ali.totals, m: u6ali.merge && u6ali.merge.reason }))
+const u6all = await json('/dsh-aliyun-credit/usage.json?days=all&cloud=all')
+check('days=all&cloud=all 合并：调用次数相加', u6all.totals.calls === baseCalls + 3, u6all.totals.calls + ' vs ' + baseCalls)
+check('days=all&cloud=all 合并：tokens 相加', u6all.totals.totalTokens === baseTokens + 5000, u6all.totals.totalTokens + ' vs ' + baseTokens)
+check('合并后 merge.applied=true 且列出 OTHER-PC', u6all.merge && u6all.merge.applied === true && u6all.merge.items.some((i) => i.machine === 'OTHER-PC'), JSON.stringify(u6all.merge))
+check('合并后本机 local 数值仍是本机', u6all.local && u6all.local.totals.totalTokens === baseTokens, JSON.stringify(u6all.local && u6all.local.totals))
+check('合并后 sessions 只有本机会话', u6all.sessions.length === 1 && u6all.sessions[0].id === 's8', JSON.stringify(u6all.sessions.map((s) => s.id)))
+/* 混入一份局部范围（days=7）的导入快照：全量合并时它必须被忽略，也不能算作「已接入」的机器。 */
+const partialSnap = JSON.parse(JSON.stringify(fakeSnap))
+partialSnap.machine = 'PARTIAL-PC'
+partialSnap.range = { ...partialSnap.range, days: 7 }
+partialSnap.totals = { ...partialSnap.totals, calls: 4, totalTokens: 7000, estimatedCost: 0.7 }
+const impPartial = await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'usage-import', snapshot: partialSnap } })
+check('导入局部范围快照成功', JSON.parse(impPartial.body).ok === true, impPartial.body.slice(0, 160))
+const u6mix = await json('/dsh-aliyun-credit/usage.json?days=all&cloud=all')
+check('局部范围快照不参与全量合并', u6mix.totals.calls === baseCalls + 3 && u6mix.totals.totalTokens === baseTokens + 5000, JSON.stringify(u6mix.totals))
+check('merge.items / machines 只列真正参与合并的全历史快照', u6mix.merge && u6mix.merge.applied === true && u6mix.merge.items.some((i) => i.machine === 'OTHER-PC') && !u6mix.merge.items.some((i) => i.machine === 'PARTIAL-PC') && u6mix.merge.machines && u6mix.merge.machines.length === 1 && u6mix.merge.machines[0] === 'OTHER-PC', JSON.stringify(u6mix.merge))
+await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'usage-import-remove', machine: 'PARTIAL-PC' } })
+const u6full = await json('/dsh-aliyun-credit/usage.json?days=all&cloud=all&full=1&refresh=1')
+check('full=1 全历史核对不合并导入快照', u6full.totals.calls === baseCalls && u6full.merge && u6full.merge.applied === false && u6full.merge.reason === 'full', JSON.stringify({ t: u6full.totals, m: u6full.merge && u6full.merge.reason }))
 const bad = await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'usage-import', snapshot: { kind: 'x' } } })
 check('非法快照被拒', JSON.parse(bad.body).ok === false, bad.body.slice(0, 160))
 await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'prefs', usageMerge: false } })
-const u6c = await json('/dsh-aliyun-credit/usage.json?days=30&cloud=all')
+const u6c = await json('/dsh-aliyun-credit/usage.json?days=all&cloud=all')
 check('关闭合并后 totals 回到本机', u6c.totals.calls === baseCalls, String(u6c.totals.calls))
-check('关闭合并后 merge.on=false', u6c.merge && u6c.merge.on === false)
+check('关闭合并后 merge.on=false 且 applied=false', u6c.merge && u6c.merge.on === false && u6c.merge.applied === false, JSON.stringify(u6c.merge))
 await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'prefs', usageMerge: true } })
 const rm = await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'usage-import-remove', machine: 'OTHER-PC' } })
 check('移除导入机器', JSON.parse(rm.body).ok === true, rm.body.slice(0, 120))
-const u6d = await json('/dsh-aliyun-credit/usage.json?days=30&cloud=all')
+const u6d = await json('/dsh-aliyun-credit/usage.json?days=all&cloud=all')
 check('移除后 totals 复原', u6d.totals.calls === baseCalls, String(u6d.totals.calls))
+check('移除后 merge.applied=false 且不再列出 OTHER-PC', u6d.merge && u6d.merge.applied === false && !u6d.merge.items.some((i) => i.machine === 'OTHER-PC'), JSON.stringify(u6d.merge))
 await call('/dsh-aliyun-credit/settings.json', { method: 'POST', body: { action: 'prefs', excludeProviders: ['workbuddy'] } })
 
 /* 节假日年度表：解析 → 写入 → 出现在设置里 → 删除 */
