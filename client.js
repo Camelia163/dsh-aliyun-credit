@@ -654,7 +654,7 @@ function AccountPickers({ accs }) {
       '.dac-holdot[data-kind="holiday"]{background:rgba(255,113,91,.75)}',
       '.dac-holdot[data-kind="extra"]{background:rgba(232,163,61,.75)}',
       '.dac-holdot[data-kind="weekend"]{background:rgba(127,127,127,.32)}',
-      '.dac-holring{display:inline-block;width:10px;height:10px;border-radius:50%;border:1.5px solid var(--dsw-alias-brand-primary,#4c8dff);box-sizing:border-box}',
+      '.dac-holtodaydot{display:inline-block;width:12px;height:12px;border-radius:4px;background:#2563eb}',
       '.dac-holcal{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}',
       '.dac-holnav{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:4px 0 2px}',
       '.dac-holrange{font-size:12px;font-weight:650;min-width:120px;text-align:center;color:var(--dsw-alias-label-primary,#e8ecf4);font-variant-numeric:tabular-nums}',
@@ -670,7 +670,8 @@ function AccountPickers({ accs }) {
       '.dac-day[data-kind="holiday"]{background:rgba(255,113,91,.26);color:var(--dsw-alias-label-primary,#e8ecf4);font-weight:700}',
       '.dac-day[data-kind="extra"]{background:rgba(232,163,61,.24);font-weight:650}',
       '.dac-day[data-kind="extra"]::after{content:"";position:absolute;left:6px;right:6px;bottom:2px;height:2px;border-radius:1px;background:rgba(232,163,61,.9)}',
-      '.dac-day[data-today="1"]{box-shadow:inset 0 0 0 1.5px var(--dsw-alias-brand-primary,#4c8dff)}',
+      /* 「今天」用实心蓝色块 + 白字标出，优先级高于周末 / 法定假日 / 额外闲时的底色。 */
+      '.dac-day[data-today="1"]{background:#2563eb;color:#fff;font-weight:700}',
       '.dac-holonly{display:flex;flex-direction:column;gap:8px}',
       '.dac-holgroup{display:flex;align-items:flex-start;gap:10px;padding:7px 0;border-top:1px dashed var(--dsw-alias-separator-primary,rgba(127,127,127,.18))}',
       '.dac-holmonth{flex:0 0 42px;font-size:12px;font-weight:650;color:var(--dsw-alias-label-primary,#e8ecf4);padding-top:3px}',
@@ -1479,7 +1480,7 @@ function AccountPickers({ accs }) {
                         h('span', null, h('i', { className: 'dac-holdot', 'data-kind': 'holiday' }), '法定放假日（闲时）'),
                         h('span', null, h('i', { className: 'dac-holdot', 'data-kind': 'extra' }), '额外闲时'),
                         h('span', null, h('i', { className: 'dac-holdot', 'data-kind': 'weekend' }), '周末（闲时）'),
-                        h('span', null, h('i', { className: 'dac-holring' }), '今天'))
+                        h('span', null, h('i', { className: 'dac-holtodaydot' }), '今天'))
                     return h(React.Fragment, null,
                       h('div', { className: 'dac-holcalwrap', 'data-view': 'calendar', 'data-month-start': String(clampedStart), 'data-today': todayKey, style: { marginTop: 8 } },
                         legend,
