@@ -763,15 +763,18 @@ rt.slots.length = 0
 sv = render(t.SettingsView)
 
 const fullMonthTitles = ['1 月', '2 月', '3 月', '4 月', '5 月', '6 月', '7 月', '8 月', '9 月', '10 月', '11 月', '12 月']
-const initialHolStart = Math.min(10, Math.max(1, new Date().getMonth()))
+const initialHolStart = Math.floor(new Date().getMonth() / 3) * 3 + 1
+const initialHolQuarter = Math.floor((initialHolStart - 1) / 3) + 1
 const prevHolBtn = (root) => all(root).find((n) => n.type === 'button' && n.props['data-holnav'] === 'prev')
 const nextHolBtn = (root) => all(root).find((n) => n.type === 'button' && n.props['data-holnav'] === 'next')
 
-await ok('年度表默认是紧凑日历：只显示当前年 2026，每次连续 3 个月，周一开始并带图例', () => {
+await ok('年度表默认是紧凑日历：只显示当前年 2026，每次一个季度（连续 3 个月），周一开始并带图例', () => {
   const wrap = byClass(sv, 'dac-holcalwrap')[0]
   assert.ok(wrap, '应有日历包裹层')
   assert.equal(wrap.props['data-view'], 'calendar')
   assert.equal(Number(wrap.props['data-month-start']), initialHolStart)
+  assert.equal(Number(wrap.props['data-quarter']), initialHolQuarter)
+  assert.equal(Number(wrap.props['data-month-start']) % 3, 1, '默认窗口必须从季度首月开始')
   const shown = byClass(sv, 'dac-month')
   assert.equal(shown.length, 3, '每行三个月，默认只渲染三个月')
   assert.deepEqual(byClass(sv, 'dac-monthtitle').map((n) => textOf(n)), fullMonthTitles.slice(initialHolStart - 1, initialHolStart + 2))
@@ -807,34 +810,62 @@ await ok('日历默认按实际日期显示今天：标签显示几月几号，�
   assert.equal(todayBtn.props.disabled, true, '已在今天所在窗口时按钮禁用')
 })
 
-await ok('年份切换 / 上一组 / 下一组：一次翻一个月，跨年边界进入下一年，年份 chip 回到该年初始窗口', () => {
+await ok('年份切换 / 上一季度 / 下一季度：一次翻一个整季（只有 1–3、4–6、7–9、10–12 月），跨年边界进入下一年，年份 chip 回到该年初始季度', () => {
+  assert.equal(textOf(prevHolBtn(sv)), '‹ 上一季度')
+  assert.equal(textOf(nextHolBtn(sv)), '下一季度 ›')
   button(sv, '2027 年').props.onClick()
   sv = render(t.SettingsView)
   let wrap = byClass(sv, 'dac-holcalwrap')[0]
-  assert.equal(Number(wrap.props['data-month-start']), 1, '非当前年从 1 月开始')
+  assert.equal(Number(wrap.props['data-month-start']), 1, '非当前年从第一季度开始')
+  assert.equal(Number(wrap.props['data-quarter']), 1)
   assert.deepEqual(byClass(sv, 'dac-monthtitle').map((n) => textOf(n)), ['1 月', '2 月', '3 月'])
   assert.ok(textOf(sv).includes('2027 年 · 1–3 月'))
   nextHolBtn(sv).props.onClick()
   sv = render(t.SettingsView)
-  assert.deepEqual(byClass(sv, 'dac-monthtitle').map((n) => textOf(n)), ['2 月', '3 月', '4 月'])
+  wrap = byClass(sv, 'dac-holcalwrap')[0]
+  assert.equal(Number(wrap.props['data-month-start']), 4, '下一季度应从 4 月开始，不能滑到 2–4 月')
+  assert.equal(Number(wrap.props['data-quarter']), 2)
+  assert.deepEqual(byClass(sv, 'dac-monthtitle').map((n) => textOf(n)), ['4 月', '5 月', '6 月'])
+  nextHolBtn(sv).props.onClick()
+  sv = render(t.SettingsView)
+  wrap = byClass(sv, 'dac-holcalwrap')[0]
+  assert.equal(Number(wrap.props['data-month-start']), 7, '再下一季度应从 7 月开始，不能滑到 5–7 月')
+  assert.deepEqual(byClass(sv, 'dac-monthtitle').map((n) => textOf(n)), ['7 月', '8 月', '9 月'])
+  nextHolBtn(sv).props.onClick()
+  sv = render(t.SettingsView)
+  wrap = byClass(sv, 'dac-holcalwrap')[0]
+  assert.equal(Number(wrap.props['data-month-start']), 10, '第四季度应从 10 月开始')
+  assert.equal(Number(wrap.props['data-quarter']), 4)
+  assert.deepEqual(byClass(sv, 'dac-monthtitle').map((n) => textOf(n)), ['10 月', '11 月', '12 月'])
+  assert.equal(nextHolBtn(sv).props.disabled, true, '最后一年第四季度不能再往后')
   prevHolBtn(sv).props.onClick()
   sv = render(t.SettingsView)
+  wrap = byClass(sv, 'dac-holcalwrap')[0]
+  assert.equal(Number(wrap.props['data-month-start']), 7, '上一季度回到 7–9 月')
+  assert.deepEqual(byClass(sv, 'dac-monthtitle').map((n) => textOf(n)), ['7 月', '8 月', '9 月'])
+  prevHolBtn(sv).props.onClick()
+  sv = render(t.SettingsView)
+  prevHolBtn(sv).props.onClick()
+  sv = render(t.SettingsView)
+  wrap = byClass(sv, 'dac-holcalwrap')[0]
+  assert.equal(Number(wrap.props['data-month-start']), 1)
   assert.deepEqual(byClass(sv, 'dac-monthtitle').map((n) => textOf(n)), ['1 月', '2 月', '3 月'])
   prevHolBtn(sv).props.onClick()
   sv = render(t.SettingsView)
   wrap = byClass(sv, 'dac-holcalwrap')[0]
-  assert.equal(Number(wrap.props['data-month-start']), 10, '在 2027 年第一组再往前翻进入 2026 年最后一组')
+  assert.equal(Number(wrap.props['data-month-start']), 10, '在 2027 年第一季度再往前翻进入 2026 年第四季度')
+  assert.equal(Number(wrap.props['data-quarter']), 4)
   assert.deepEqual(byClass(sv, 'dac-monthtitle').map((n) => textOf(n)), ['10 月', '11 月', '12 月'])
   assert.ok(textOf(sv).includes('2026 年 · 10–12 月'))
   button(sv, '2026 年').props.onClick()
   sv = render(t.SettingsView)
-  assert.equal(Number(byClass(sv, 'dac-holcalwrap')[0].props['data-month-start']), initialHolStart, '点回当前年恢复包含本月的初始窗口')
+  assert.equal(Number(byClass(sv, 'dac-holcalwrap')[0].props['data-month-start']), initialHolStart, '点回当前年恢复包含本月的初始季度')
   while (Number(byClass(sv, 'dac-holcalwrap')[0].props['data-month-start']) > 1) {
     prevHolBtn(sv).props.onClick()
     sv = render(t.SettingsView)
   }
   assert.deepEqual(byClass(sv, 'dac-monthtitle').map((n) => textOf(n)), ['1 月', '2 月', '3 月'])
-  assert.equal(prevHolBtn(sv).props.disabled, true, '最早一年第一组不能再往前')
+  assert.equal(prevHolBtn(sv).props.disabled, true, '最早一年第一季度不能再往前')
 })
 
 await ok('紧凑日历的法定日 / 额外闲时 / 周末 / 今天标色与提示正确（1–3 月窗口）', () => {

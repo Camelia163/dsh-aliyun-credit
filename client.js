@@ -879,8 +879,8 @@ function AccountPickers({ accs }) {
       const now = d instanceof Date && !Number.isNaN(d.getTime()) ? d : new Date()
       return now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0')
     }
-    /** 紧凑日历默认窗口起点：包含当前月份的连续三个月，最多从 10 月（10–12 月）开始。 */
-    const holidayDefaultStart = () => Math.min(10, Math.max(1, new Date().getMonth()))
+    /** 紧凑日历默认季度起点：包含当前月份的那个季度，起点为 1 / 4 / 7 / 10 月。 */
+    const holidayDefaultStart = () => Math.floor(new Date().getMonth() / 3) * 3 + 1
 
     /** 把某年的法定放假日 + 额外闲时日排成 12 个月的周历（周一为每周第一天）。 */
     function holidayCalendarMonths(year, holidayDays, extraDays) {
@@ -1014,10 +1014,10 @@ function AccountPickers({ accs }) {
       /* 年度表视图：日历 / 只看放假日期；selected 年份默认当前年，导入保存后跳到那一年。 */
       const [holView, setHolView] = React.useState('calendar')
       const [holYearPicked, setHolYearPicked] = React.useState(null)
-      /* 紧凑日历：每行三个月，从当前月份所在的一组开始；holAll 控制全年弹窗。 */
+      /* 紧凑日历：每行一个季度（连续三个月），从当前月份所在季度开始；holAll 控制全年弹窗。 */
       const [holMonthStart, setHolMonthStart] = React.useState(() => holidayDefaultStart())
       const [holAll, setHolAll] = React.useState(false)
-      /* 用户手动翻过年份/月份后不再自动跟随；点「今天」恢复自动定位。 */
+      /* 用户手动翻过年份/季度后不再自动跟随；点「今天」恢复自动定位。 */
       const [holManual, setHolManual] = React.useState(false)
       const todayMonthIndex = new Date().getMonth()
       React.useEffect(() => {
@@ -1084,12 +1084,13 @@ function AccountPickers({ accs }) {
       const pickHolidayYear = (year) => {
         setHolYearPicked(year)
         setHolMonthStart(year === holidayNowYear ? holidayDefaultStart() : 1)
-        /* 点回当前年视为回到今天所在年度，恢复自动跟随；翻其他年份/月份才固定住窗口。 */
+        /* 点回当前年视为回到今天所在年度，恢复自动跟随；翻其他年份/季度才固定住窗口。 */
         setHolManual(year !== holidayNowYear)
       }
-      const moveHolidayMonths = (delta) => {
+      /** 按整季度翻页：每次 ±3 个月，窗口只会是 1–3 / 4–6 / 7–9 / 10–12 月。 */
+      const moveHolidayQuarters = (delta) => {
         setHolManual(true)
-        const next = holMonthStart + delta
+        const next = holMonthStart + delta * 3
         if (next >= 1 && next <= 10) { setHolMonthStart(next); return }
         const at = holidayYearOrder.indexOf(holidayShownYear)
         if (next > 10 && at >= 0 && at < holidayYearOrder.length - 1) {
@@ -1100,7 +1101,7 @@ function AccountPickers({ accs }) {
           setHolMonthStart(10)
         }
       }
-      /** 回到今天：清掉手动选年，恢复默认年度与包含当前实际月份的三个月窗口。 */
+      /** 回到今天：清掉手动选年，恢复默认年度与包含当前实际月份的季度窗口。 */
       const backToHolidayToday = () => {
         setHolYearPicked(null)
         setHolMonthStart(holidayDefaultStart())
@@ -1482,23 +1483,23 @@ function AccountPickers({ accs }) {
                         h('span', null, h('i', { className: 'dac-holdot', 'data-kind': 'weekend' }), '周末（闲时）'),
                         h('span', null, h('i', { className: 'dac-holtodaydot' }), '今天'))
                     return h(React.Fragment, null,
-                      h('div', { className: 'dac-holcalwrap', 'data-view': 'calendar', 'data-month-start': String(clampedStart), 'data-today': todayKey, style: { marginTop: 8 } },
+                      h('div', { className: 'dac-holcalwrap', 'data-view': 'calendar', 'data-month-start': String(clampedStart), 'data-quarter': String(Math.floor((clampedStart - 1) / 3) + 1), 'data-today': todayKey, style: { marginTop: 8 } },
                         legend,
                         h('div', { className: 'dac-holnav' },
-                          h('button', { className: 'dac-btn dac-btnmini', type: 'button', 'data-holnav': 'prev', disabled: !canPrev, title: '向前翻一个月', onClick: () => moveHolidayMonths(-1) }, '‹ 上一组'),
+                          h('button', { className: 'dac-btn dac-btnmini', type: 'button', 'data-holnav': 'prev', disabled: !canPrev, title: '向前翻一个季度', onClick: () => moveHolidayQuarters(-1) }, '‹ 上一季度'),
                           h('div', { className: 'dac-holrange', 'data-holrange': '1' }, year + ' 年 · ' + clampedStart + '–' + (clampedStart + 2) + ' 月'),
                           h('span', { className: 'dac-sub', 'data-today-label': todayKey, title: '按当前实际日期显示今天是几号' }, '今天 ' + todayLabel),
-                          h('button', { className: 'dac-btn dac-btnmini', type: 'button', 'data-holnav': 'next', disabled: !canNext, title: '向后翻一个月', onClick: () => moveHolidayMonths(1) }, '下一组 ›'),
+                          h('button', { className: 'dac-btn dac-btnmini', type: 'button', 'data-holnav': 'next', disabled: !canNext, title: '向后翻一个季度', onClick: () => moveHolidayQuarters(1) }, '下一季度 ›'),
                           h('div', { className: 'dac-spacer' }),
                           h('button', {
                             className: 'dac-btn', type: 'button', 'data-holtoday': '1',
                             disabled: !todayHasData || (year === todayYear && clampedStart === holidayDefaultStart() && !holManual),
-                            title: todayHasData ? '回到今天所在的月份' : '今天所在的年份暂无节假日数据',
+                            title: todayHasData ? '回到今天所在的季度' : '今天所在的年份暂无节假日数据',
                             onClick: backToHolidayToday,
                           }, '今天'),
                           h('button', { className: 'dac-btn', type: 'button', 'data-holall': 'open', onClick: () => setHolAll(true) }, '查看全年')),
                         renderMonths(visibleMonths),
-                        h('div', { className: 'dac-sub' }, '每次显示连续三个月，点「上一组 / 下一组」左右翻月；「查看全年」在弹窗里展示 ' + year + ' 年全部 12 个月。')),
+                        h('div', { className: 'dac-sub' }, '每次显示一个季度（连续三个月），点「上一季度 / 下一季度」整季翻页；「查看全年」在弹窗里展示 ' + year + ' 年全部 12 个月。')),
                       holAll ? h(Modal, {
                         title: year + ' 年全年节假日日历',
                         onClose: () => setHolAll(false),

@@ -248,7 +248,7 @@ dsh-aliyun-credit/
 └─ tests/                # 纯逻辑测试与无头 UI 测试
 ```
 
-- 测试命令：`node tests/usage-pricing.test.mjs`、`node tests/test-ui-v150.mjs`、`node tests/test-usage-route.mjs`、`node tests/test-backend-hardening.mjs`、`node tests/test-ui-models-import.mjs`、`node tests/test-ui-settings.mjs`、`node tests/test-holidays.test.mjs`、`node tests/test-models-dev.mjs`、`node tests/test-merge-usage.test.mjs`。覆盖 usage 规范化、fork 去重、忙闲时计价、缓存命中率、未定价、来源归属与筛选、按供应商校验 / 读写 / 匹配、全历史与安装后口径对账、每日合计表尾行、热力图、models.dev 导入、节假日解析、节假日日历默认定位今天 / 回到今天、多机合并、设置页流程，以及后端加固（代金券部分失败 / 截断告警、预算花费不完整不缓存、账单截断与空结果退避、非法日期与超大区间、快照回填范围与合并口径、同源 / Content-Type 入口防护）。当前共 317 项离线测试：`usage-pricing` / `merge-usage` / `holidays` 合计 18 项（`node --test`），`test-usage-route` 83 项，`test-backend-hardening` 85 项，`test-models-dev` 13 项，`test-ui-models-import` 17 项，`test-ui-settings` 60 项，`test-ui-v150` 41 项。
+- 测试命令：`node tests/usage-pricing.test.mjs`、`node tests/test-ui-v150.mjs`、`node tests/test-usage-route.mjs`、`node tests/test-backend-hardening.mjs`、`node tests/test-ui-models-import.mjs`、`node tests/test-ui-settings.mjs`、`node tests/test-holidays.test.mjs`、`node tests/test-models-dev.mjs`、`node tests/test-merge-usage.test.mjs`。覆盖 usage 规范化、fork 去重、忙闲时计价、缓存命中率、未定价、来源归属与筛选、按供应商校验 / 读写 / 匹配、全历史与安装后口径对账、每日合计表尾行、热力图、models.dev 导入、节假日解析、节假日日历默认定位今天 / 回到今天 / 按季度整季翻页、多机合并、设置页流程，以及后端加固（代金券部分失败 / 截断告警、预算花费不完整不缓存、账单截断与空结果退避、非法日期与超大区间、快照回填范围与合并口径、同源 / Content-Type 入口防护）。当前共 317 项离线测试：`usage-pricing` / `merge-usage` / `holidays` 合计 18 项（`node --test`），`test-usage-route` 83 项，`test-backend-hardening` 85 项，`test-models-dev` 13 项，`test-ui-models-import` 17 项，`test-ui-settings` 60 项，`test-ui-v150` 41 项。
 - 修改源码后重新加载插件生效；纯客户端改动刷新页面即可。宿主重复加载时会释放自己的旧路由，失败记入插件日志。
 - 提交前运行 `npm run scan`（`tools/precommit-scan.mjs`）：会检查 JSON 可解析、所有文本文件无 UTF-8 BOM，以及其它提交规范。
 - 版本发布固定流程：`npm run bump -- patch|minor|major|x.y.z` → 在本文「版本记录」补一行 → `npm run scan` → `git commit`。`npm run bump -- --check` 只校验 `package.json` 与 README 顶部版本一致、无 BOM。不要手工用 PowerShell 写回版本号。
@@ -280,6 +280,7 @@ dsh-aliyun-credit/
 
 | 版本 | 主要变化 |
 | --- | --- |
+| v1.18.2 | 节假日日历翻页改为按季度整季切换：按钮为「上一季度 / 下一季度」，每次在 1–3、4–6、7–9、10–12 月四组之间切换，不再出现 2–4、3–5 这类滑动窗口；默认季度同样按当前实际月份对齐到季度首月。 |
 | v1.18.1 | 节假日日历的「今天」改为实心蓝色色块 + 白色加粗数字标出（图例同步为同色色块），不再只在外围描圈；今天落在周末 / 法定假日 / 额外闲时时蓝色块优先显示。 |
 | v1.18.0 | 节假日日历视图按实际日期默认定位今天：打开即显示包含当前月份的连续三个月并标出今天，标题栏显示「今天 M 月 D 日」；跨月自动跟随，翻到其它年份/月份后点「今天」可一键回到今天所在年度与窗口。 |
 | v1.17.0 | 安全与口径加固：插件路由统一同源 / `Content-Type` 入口防护；代金券后续页失败或截断、预算花费不完整、账单截断或未出账空结果不再静默或误标最终；非法统计起点 / 日期区间安全回退；每日快照只回填本次请求范围并清掉被覆盖日的旧分项；多机快照只在「安装后统计 + 全部时间 + 全部云」合并并说明原因，导出固定全量全云口径。客户端补齐空数据兜底、部分失败提示、键盘可访问下拉与折叠、切账号 / 刷新竞态、节假日弹窗提示与流水导出重写（导出与页面同口径、缺明细时回退账单现金额）。 |
