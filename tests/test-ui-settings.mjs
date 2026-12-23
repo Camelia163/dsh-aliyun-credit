@@ -781,6 +781,24 @@ await ok('年度表默认是紧凑日历：只显示当前年 2026，每次连�
   assert.ok(byClass(sv, 'dac-holcal')[0].props.className.includes('dac-holcal'))
 })
 
+await ok('日历默认按实际日期显示今天：标签显示几月几号，今天所在格描圈，默认窗口已含今天', () => {
+  const now = new Date()
+  const key = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0')
+  const wrap = byClass(sv, 'dac-holcalwrap')[0]
+  assert.equal(wrap.props['data-today'], key, '日历包裹层应带上实际今天的日期键')
+  const label = all(sv).find((n) => n.props && n.props['data-today-label'])
+  assert.ok(label, '应有今天日期标签')
+  assert.equal(label.props['data-today-label'], key)
+  assert.equal(textOf(label), '今天 ' + (now.getMonth() + 1) + ' 月 ' + now.getDate() + ' 日')
+  const rings = byClass(wrap, 'dac-day').filter((n) => n.props['data-today'] === '1')
+  assert.equal(rings.length, 1, '默认窗口内应有且仅有一个今天')
+  assert.equal(textOf(rings[0]), String(now.getDate()), '描圈的格子应显示今天的日号')
+  assert.ok(String(rings[0].props.title).startsWith(key + ' 周'), '今天格子的提示应以实际日期开头')
+  const todayBtn = all(sv).find((n) => n.props && n.props['data-holtoday'] === '1')
+  assert.ok(todayBtn, '应有「今天」按钮')
+  assert.equal(todayBtn.props.disabled, true, '已在今天所在窗口时按钮禁用')
+})
+
 await ok('年份切换 / 上一组 / 下一组：一次翻一个月，跨年边界进入下一年，年份 chip 回到该年初始窗口', () => {
   button(sv, '2027 年').props.onClick()
   sv = render(t.SettingsView)
@@ -830,6 +848,24 @@ await ok('紧凑日历的法定日 / 额外闲时 / 周末 / 今天标色与提�
   const nowCheck = new Date()
   const todayVisible = nowCheck.getFullYear() === 2026 && nowCheck.getMonth() + 1 >= 1 && nowCheck.getMonth() + 1 <= 3
   assert.equal(days.filter((n) => n.props['data-today'] === '1').length, todayVisible ? 1 : 0, '只有视图中包含今天时才描今天')
+})
+
+await ok('翻到别的年份后点「今天」一键回到今天所在年度与包含今天的三个月窗口', () => {
+  const now = new Date()
+  const otherYear = [2026, 2027, 2028].find((y) => y !== now.getFullYear())
+  button(sv, otherYear + ' 年').props.onClick()
+  sv = render(t.SettingsView)
+  assert.equal(Number(byClass(sv, 'dac-holcalwrap')[0].props['data-month-start']), 1, '先离开今天的窗口')
+  const todayBtn = all(sv).find((n) => n.props && n.props['data-holtoday'] === '1')
+  assert.equal(todayBtn.props.disabled, false, '不在今天所在年度时按钮可用')
+  todayBtn.props.onClick()
+  sv = render(t.SettingsView)
+  const wrap = byClass(sv, 'dac-holcalwrap')[0]
+  assert.equal(Number(wrap.props['data-month-start']), initialHolStart, '回到包含当前月份的默认窗口')
+  assert.ok(textOf(sv).includes(now.getFullYear() + ' 年 · ' + initialHolStart + '–' + (initialHolStart + 2) + ' 月'))
+  const rings = byClass(wrap, 'dac-day').filter((n) => n.props['data-today'] === '1')
+  assert.equal(rings.length, 1, '回到今天后应重新描出今天')
+  assert.equal(rings[0].props['data-today'], '1')
 })
 
 await ok('点「查看全年」弹出宽弹窗展示 12 个月，关闭后回到原来的三个月窗口', () => {
